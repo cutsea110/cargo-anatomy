@@ -2126,3 +2126,89 @@ fn include_external_uses_resolved_normal_dependencies() {
     assert_eq!(package_names(&report), ["app", "regular"]);
     assert_eq!(find_package(&report, "regular")["metrics"]["ca"], 1);
 }
+
+#[test]
+fn analyzes_bare_callable_trait_objects_from_legacy_dependencies() {
+    let external = tempfile::tempdir().unwrap();
+    let source = external.path().join("src");
+    std::fs::create_dir(&source).unwrap();
+    std::fs::write(
+        source.join("lib.rs"),
+        "mod hooks;\npub use hooks::Callback;\npub struct Event;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        source.join("hooks.rs"),
+        r#"
+        #![allow(bare_trait_objects)]
+        use super::Event;
+        use std::ops::FnMut as Call;
+
+        pub type Callback = Fn(&Event) + Sync + Send + 'static;
+        pub type Qualified = Box<for<'a> ::std::ops::Fn(&'a Event) -> Event>;
+        pub type Nested = Box<Call(&Fn(Event))>;
+
+        pub fn setup() {
+            (|| {
+                type Local = Fn(&Event) + Sync + Send + 'static;
+                let _: Option<Box<Local>> = None;
+            })();
+        }
+        "#,
+    )
+    .unwrap();
+
+    let ws = create_workspace(&[("app", "pub struct App(pub Box<legacy::Callback>);")]);
+    let mut manifest = std::fs::OpenOptions::new()
+        .append(true)
+        .open(ws.path().join("app/Cargo.toml"))
+        .unwrap();
+    write!(
+        manifest,
+        "\n[dependencies]\nlegacy = {{ path = \"{}\" }}\n",
+        toml_path(external.path())
+    )
+    .unwrap();
+
+    for edition in ["2015", "2018"] {
+        std::fs::write(
+            external.path().join("Cargo.toml"),
+            format!("[package]\nname = \"legacy\"\nversion = \"0.1.0\"\nedition = \"{edition}\"\n"),
+        )
+        .unwrap();
+        let report = json_report(ws.path(), &["-x"]);
+        let package = find_package(&report, "legacy");
+        assert_eq!(package["metrics"]["n"], 5);
+        assert_eq!(package["metrics"]["r"], 4);
+        assert_eq!(
+            package["details"]["internal_depends_on"],
+            serde_json::json!({
+                "Callback": ["Event"],
+                "Qualified": ["Event"],
+                "Nested": ["Event"],
+                "Local": ["Event"],
+                "setup": ["Local"],
+            }),
+        );
+        assert_eq!(package["metrics"]["ca"], 1);
+    }
+}
+
+#[test]
+fn reports_syntax_errors_at_the_original_location() {
+    let source = "pub struct Event;\npub type Callback = Fn(&Event) + Send;\npub type Broken = ;\n";
+    for (edition, expected) in [("2021", "lib.rs:2:"), ("2018", "lib.rs:3:")] {
+        let ws = create_workspace(&[("app", source)]);
+        std::fs::write(
+            ws.path().join("app/Cargo.toml"),
+            format!("[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"{edition}\"\n"),
+        )
+        .unwrap();
+        let failure = cargo_bin_cmd!("cargo-anatomy")
+            .current_dir(ws.path())
+            .assert()
+            .failure()
+            .stdout("");
+        assert_contains(&failure.get_output().stderr, expected);
+    }
+}

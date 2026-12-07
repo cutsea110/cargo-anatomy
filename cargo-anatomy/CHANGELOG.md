@@ -10,6 +10,7 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- Parse bare callable trait objects in Rust 2015 and 2018 sources, and show line and column for syntax errors.
 - Resolve same-named types and imports using their Rust module and target scopes.
 - Use Cargo package identities and dependency aliases when resolving external references.
 - Follow module declarations from Cargo target roots and honor production cfg conditions.

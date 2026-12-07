@@ -111,6 +111,7 @@ dependencies = [
  "clap",
  "env_logger",
  "log",
+ "proc-macro2",
  "serde",
  "serde_json",
  "serde_norway",

@@ -1,4 +1,6 @@
-use cargo_metadata::{Package, Target};
+mod syntax;
+
+use cargo_metadata::{Edition, Package, Target};
 use std::collections::{HashMap, HashSet};
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
@@ -275,6 +277,7 @@ pub(crate) fn parse_targets<'a>(
             let path = target.src_path.as_std_path();
             let file = ModuleLoader {
                 cfg,
+                edition: target.edition,
                 loading: HashSet::new(),
             }
             .load(path, path.parent().unwrap_or(Path::new(".")))?;
@@ -285,6 +288,7 @@ pub(crate) fn parse_targets<'a>(
 
 struct ModuleLoader<'a> {
     cfg: &'a Cfg<'a>,
+    edition: Edition,
     loading: HashSet<PathBuf>,
 }
 
@@ -307,10 +311,11 @@ impl ModuleLoader<'_> {
     fn read_file(&mut self, path: &Path, module_dir: &Path) -> io::Result<File> {
         log::debug!("parsing {}", path.display());
         let content = std::fs::read_to_string(path).map_err(|error| file_error(path, error))?;
-        let mut file = syn::parse_file(&content).map_err(|error| {
+        let mut file = syntax::parse_file(&content, self.edition).map_err(|error| {
+            let at = error.span().start();
             io::Error::new(
                 ErrorKind::InvalidData,
-                format!("{}: {error}", path.display()),
+                format!("{}:{}:{}: {error}", path.display(), at.line, at.column + 1),
             )
         })?;
         if self.cfg.active(&file.attrs) {

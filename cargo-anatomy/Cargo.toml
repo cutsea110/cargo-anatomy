@@ -16,6 +16,7 @@ categories = [
 
 [dependencies]
 cargo_metadata = "0.23"
+proc-macro2 = { version = "1", features = ["span-locations"] }
 syn = { version = "3", features = ["full", "visit", "visit-mut"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
