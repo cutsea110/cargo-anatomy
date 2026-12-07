@@ -1197,7 +1197,7 @@ fn external_scope_pkg_prefix_filters_namespace_crates() {
         .collect();
     assert!(names.contains("app"));
     assert!(names.contains("myorg-core"));
-    assert!(names.contains("myorg-leaf"));
+    assert!(!names.contains("myorg-leaf"));
     assert!(!names.contains("third-party"));
 }
 
@@ -1245,7 +1245,7 @@ fn external_scope_dep_matches_dependency_alias() {
 }
 
 #[test]
-fn external_scope_comma_separated_packages_include_transitive_chain_members() {
+fn include_external_and_scopes_select_only_direct_dependencies() {
     let c = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(c.path().join("src")).unwrap();
     std::fs::write(
@@ -1253,7 +1253,8 @@ fn external_scope_comma_separated_packages_include_transitive_chain_members() {
         "[package]\nname = \"external-c\"\nversion = \"0.1.0\"\n",
     )
     .unwrap();
-    std::fs::write(c.path().join("src/lib.rs"), "pub struct C;\n").unwrap();
+    let transitive_source = c.path().join("src/lib.rs");
+    std::fs::write(&transitive_source, "pub struct").unwrap();
 
     let b = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(b.path().join("src")).unwrap();
@@ -1294,21 +1295,42 @@ fn external_scope_comma_separated_packages_include_transitive_chain_members() {
     )
     .unwrap();
 
-    let mut cmd = cargo_bin_cmd!("cargo-anatomy");
-    cmd.args(["-x", "--external-scope", "pkg:external-b,pkg:external-c"])
-        .current_dir(ws.path());
-    let out = cmd.assert().get_output().stdout.clone();
-    let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
-    let names: std::collections::HashSet<String> = v["crates"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|c| c["crate_name"].as_str().unwrap().to_string())
-        .collect();
-    assert!(names.contains("app"));
-    assert!(names.contains("external-b"));
-    assert!(names.contains("external-c"));
-    assert!(!names.contains("other-dep"));
+    let report = json_report(ws.path(), &["-x"]);
+    assert_eq!(package_names(&report), ["app", "external-b", "other-dep"]);
+    let app = find_package(&report, "app");
+    assert_eq!(app["metrics"]["ce"], 1);
+    assert_eq!(find_package(&report, "external-b")["metrics"]["ce"], 0);
+
+    let args = ["-x", "--external-scope", "pkg:external-b,pkg:external-c"];
+    let report = json_report(ws.path(), &args);
+    assert_eq!(package_names(&report), ["app", "external-b"]);
+
+    // A dependency of a second member is still direct, even if it is also reached transitively.
+    std::fs::write(transitive_source, "pub struct C;\n").unwrap();
+    std::fs::create_dir_all(ws.path().join("tool/src")).unwrap();
+    std::fs::write(
+        ws.path().join("Cargo.toml"),
+        "[workspace]\nmembers = [\"app\", \"tool\"]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws.path().join("tool/Cargo.toml"),
+        format!(
+            "[package]\nname = \"tool\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nexternal-c = {{ path = \"{}\" }}\n",
+            toml_path(c.path())
+        ),
+    ).unwrap();
+    std::fs::write(
+        ws.path().join("tool/src/lib.rs"),
+        "pub struct Tool(pub external_c::C);",
+    )
+    .unwrap();
+    let report = json_report(ws.path(), &args);
+    assert_eq!(
+        package_names(&report),
+        ["app", "external-b", "external-c", "tool"]
+    );
+    assert_eq!(find_package(&report, "external-c")["metrics"]["ca"], 2);
 }
 
 #[test]
@@ -1348,12 +1370,17 @@ fn external_scope_dep_ignores_non_workspace_dependency_edges() {
     )
     .unwrap();
 
-    let mut cmd = cargo_bin_cmd!("cargo-anatomy");
-    cmd.args(["-x", "--external-scope", "dep:leaf_alias"])
-        .current_dir(ws.path());
-    let assert = cmd.assert().failure();
-    let err = String::from_utf8_lossy(&assert.get_output().stderr);
-    assert!(err.contains("no external crates matched --external-scope"));
+    for selector in ["dep:leaf_alias", "pkg:external-leaf", "crate:external_leaf"] {
+        let failure = cargo_bin_cmd!("cargo-anatomy")
+            .args(["-x", "--external-scope", selector])
+            .current_dir(ws.path())
+            .assert()
+            .failure();
+        assert_contains(
+            &failure.get_output().stderr,
+            "no external crates matched --external-scope",
+        );
+    }
 }
 
 #[test]
@@ -1462,6 +1489,17 @@ fn fails_on_d_prime_ge() {
     let mut cmd = cargo_bin_cmd!("cargo-anatomy");
     cmd.args(["--d-prime-ge", "0.9"]).current_dir(dir.path());
     cmd.assert().failure();
+}
+
+fn package_names(report: &serde_json::Value) -> Vec<&str> {
+    let mut names: Vec<_> = report["crates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["crate_name"].as_str().unwrap())
+        .collect();
+    names.sort_unstable();
+    names
 }
 
 fn find_package<'a>(report: &'a serde_json::Value, name: &str) -> &'a serde_json::Value {
@@ -2031,4 +2069,60 @@ fn prunes_inactive_enum_variant_and_method_references() {
             "Selected": ["Factory", "Ordinary"]
         })
     );
+}
+
+#[test]
+fn include_external_uses_resolved_normal_dependencies() {
+    let deps = create_workspace(&[
+        ("regular", "pub struct Regular;"),
+        ("platform", "pub struct Platform;"),
+        ("development", "pub struct Development;"),
+        ("build", "pub struct Build;"),
+        ("inactive", "pub struct Inactive;"),
+        ("unused", "pub struct Unused;"),
+    ]);
+    let path = |name: &str| toml_path(&deps.path().join(name));
+    let ws = create_workspace(&[(
+        "app",
+        "pub struct App(pub regular::Regular, pub platform::Platform);",
+    )]);
+    std::fs::write(
+        ws.path().join("Cargo.toml"),
+        format!(
+            "[workspace]\nmembers = [\"app\"]\nresolver = \"2\"\n[workspace.dependencies]\nregular = {{ path = \"{}\" }}\nunused = {{ path = \"{}\" }}\n",
+            path("regular"),
+            path("unused"),
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        ws.path().join("app/Cargo.toml"),
+        format!(
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+             [dependencies]\nregular.workspace = true\ninactive = {{ path = \"{}\", optional = true }}\n\
+             [target.'cfg(all())'.dependencies]\nplatform = {{ path = \"{}\" }}\n\
+             [dev-dependencies]\ndevelopment = {{ path = \"{}\" }}\n\
+             [build-dependencies]\nbuild = {{ path = \"{}\" }}\n",
+            path("inactive"),
+            path("platform"),
+            path("development"),
+            path("build"),
+        ),
+    )
+    .unwrap();
+    std::fs::write(ws.path().join("app/build.rs"), "fn main() {}").unwrap();
+
+    let report = json_report(ws.path(), &["--include-external"]);
+    assert_eq!(package_names(&report), ["app", "platform", "regular"]);
+
+    let report = json_report(
+        ws.path(),
+        &[
+            "-x",
+            "--external-scope",
+            "dep:regular,dep:development,pkg:build",
+        ],
+    );
+    assert_eq!(package_names(&report), ["app", "regular"]);
+    assert_eq!(find_package(&report, "regular")["metrics"]["ca"], 1);
 }

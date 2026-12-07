@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Changed
+
+- Limit `--include-external` and `--external-scope` to direct normal dependencies of workspace members.
+
 ### Fixed
 
 - Resolve same-named types and imports using their Rust module and target scopes.

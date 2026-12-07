@@ -6,6 +6,7 @@
 mod diagram;
 
 use cargo_anatomy::{analyze_cargo_packages, crate_target_name, CrateDetail, CrateKind};
+use cargo_metadata::{DependencyKind, Metadata, NodeDep, Package};
 use clap::{Arg, ArgAction, Command};
 use log::info;
 use serde::Serialize;
@@ -98,7 +99,7 @@ const EVALUATION_HELP: &[&str] = &[
 ];
 
 const EXTERNAL_SCOPE_HELP: &[&str] = &[
-    "External scope selectors:",
+    "Selectors for direct external dependencies of workspace members:",
     "  pkg:<NAME>          package name exact match (Cargo.toml package.name)",
     "  pkg-prefix:<PREFIX> package name prefix match",
     "  crate:<NAME>        Rust crate name exact match (code-side name)",
@@ -184,22 +185,22 @@ impl ExternalScope {
         }
     }
 
-    fn matches_package(&self, package_name: &str, crate_name: &str) -> bool {
+    fn matches(&self, source: &Package, dep: &NodeDep, target: &Package) -> bool {
         match self {
-            Self::Package(name) => package_name == name,
-            Self::PackagePrefix(prefix) => package_name.starts_with(prefix),
-            Self::Crate(name) => crate_name == name,
-            Self::CratePrefix(prefix) => crate_name.starts_with(prefix),
-            Self::Dependency(_) => false,
-        }
-    }
-
-    fn matches_dependency(&self, dep_name: &str) -> bool {
-        match self {
-            Self::Dependency(name) => dep_name == name,
-            Self::Package(_) | Self::PackagePrefix(_) | Self::Crate(_) | Self::CratePrefix(_) => {
-                false
-            }
+            Self::Package(name) => target.name.as_str() == name,
+            Self::PackagePrefix(prefix) => target.name.as_str().starts_with(prefix),
+            Self::Crate(name) => crate_target_name(target) == *name,
+            Self::CratePrefix(prefix) => crate_target_name(target).starts_with(prefix),
+            Self::Dependency(key) => source.dependencies.iter().any(|declared| {
+                declared.kind == DependencyKind::Normal
+                    && declared.rename.as_deref().unwrap_or(&declared.name) == key
+                    && declared.name == target.name.as_str()
+                    && declared.req.matches(&target.version)
+                    && declared.rename.as_ref().map_or_else(
+                        || crate_target_name(target) == dep.name,
+                        |alias| alias.replace('-', "_") == dep.name,
+                    )
+            }),
         }
     }
 }
@@ -336,10 +337,10 @@ fn emit_results(
 }
 
 fn select_packages<'a>(
-    metadata: &'a cargo_metadata::Metadata,
+    metadata: &'a Metadata,
     include_external: bool,
     scopes: &[ExternalScope],
-) -> Result<Vec<&'a cargo_metadata::Package>, Box<dyn std::error::Error>> {
+) -> Result<Vec<&'a Package>, Box<dyn std::error::Error>> {
     let workspace: HashSet<_> = metadata.workspace_members.iter().collect();
     if !include_external {
         return Ok(metadata
@@ -348,52 +349,36 @@ fn select_packages<'a>(
             .filter(|pkg| workspace.contains(&pkg.id))
             .collect());
     }
-    if scopes.is_empty() {
-        return Ok(metadata.packages.iter().collect());
-    }
     let resolve = metadata
         .resolve
         .as_ref()
         .ok_or("no resolved Cargo dependency graph")?;
     let packages: HashMap<_, _> = metadata.packages.iter().map(|pkg| (&pkg.id, pkg)).collect();
     let mut external = HashSet::new();
-    for pkg in &metadata.packages {
-        if !workspace.contains(&pkg.id) {
-            let crate_name = crate_target_name(pkg);
-            if scopes
-                .iter()
-                .any(|scope| scope.matches_package(pkg.name.as_str(), &crate_name))
-            {
-                external.insert(&pkg.id);
-            }
-        }
-    }
     for node in resolve
         .nodes
         .iter()
         .filter(|node| workspace.contains(&node.id))
     {
         let source = packages[&node.id];
-        for dep in node.deps.iter().filter(|dep| !workspace.contains(&dep.pkg)) {
+        for dep in node.deps.iter().filter(|dep| {
+            !workspace.contains(&dep.pkg)
+                && dep
+                    .dep_kinds
+                    .iter()
+                    .any(|kind| kind.kind == DependencyKind::Normal)
+        }) {
             let target = packages[&dep.pkg];
-            if source.dependencies.iter().any(|declared| {
-                declared.name == target.name.as_str()
-                    && declared.req.matches(&target.version)
-                    && declared.rename.as_ref().map_or_else(
-                        || crate_target_name(target) == dep.name,
-                        |alias| alias.replace('-', "_") == dep.name,
-                    )
-                    && scopes.iter().any(|scope| {
-                        scope.matches_dependency(
-                            declared.rename.as_deref().unwrap_or(&declared.name),
-                        )
-                    })
-            }) {
+            if scopes.is_empty()
+                || scopes
+                    .iter()
+                    .any(|scope| scope.matches(source, dep, target))
+            {
                 external.insert(&dep.pkg);
             }
         }
     }
-    if external.is_empty() {
+    if !scopes.is_empty() && external.is_empty() {
         return Err("no external crates matched --external-scope".into());
     }
     Ok(metadata
@@ -455,7 +440,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Arg::new("include-external")
                 .short('x')
                 .long("include-external")
-                .help("Include external dependencies in analysis. Use --external-scope to restrict targets")
+                .help("Analyze direct external dependencies of workspace members. Use --external-scope to filter them")
                 .action(ArgAction::SetTrue),
         )
         .arg(
