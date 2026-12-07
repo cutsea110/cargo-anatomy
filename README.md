@@ -9,7 +9,7 @@
 [![Crates.io Downloads](https://img.shields.io/crates/d/cargo-anatomy.svg?label=Crates.io&logo=rust)](https://crates.io/crates/cargo-anatomy)
 [![Docker Cloud Build Status](https://img.shields.io/docker/pulls/cutsea110/cargo-anatomy?label=cargo-anatomy&logo=docker)](https://hub.docker.com/repository/docker/cutsea110/cargo-anatomy/general)
 
-`cargo-anatomy` analyzes Rust workspaces and calculates metrics inspired by Robert C. Martin's package metrics. Each crate inside the workspace is treated as a package.
+`cargo-anatomy` analyzes Rust workspaces and calculates metrics inspired by Robert C. Martin's package metrics. Metrics are reported per Cargo package, combining its library and binary targets.
 
 ## Installation
 
@@ -22,12 +22,14 @@ cargo install cargo-anatomy
 - **N** — number of classes in the crate (`struct`, `enum`, `trait` and `type` definitions).
 - **R** — number of internal class relationships. Each unique reference from one class to another within the same crate counts once.
 - **H** — relational cohesion: `H = (R + 1) / N`.
-- **Ca** — afferent coupling: the number of external classes that depend on types from this crate.
-- **Ce** — efferent coupling: the number of classes in this crate that depend on types from other crates in the workspace.
+- **Ca** — afferent coupling: the number of distinct classes in other analyzed packages that depend on a class in this package.
+- **Ce** — efferent coupling: the number of distinct classes in this package that depend on a class in another analyzed package.
 - **A** — abstraction: ratio of abstract classes (traits) to total classes, `A = abstract_classes / N`.
 - **I** — instability: `I = Ce / (Ce + Ca)`.
 - **D** — distance from the main sequence: `D = |A + I - 1| / sqrt(2)`.
 - **D'** — normalized distance from the main sequence: `D' = |A + I - 1|`.
+
+Functions, constants, statics and macros can appear in dependency details. Only relationships between the four class kinds listed under **N** affect **R**, **Ca** and **Ce**.
 
 ## Evaluation
 Each metric is also mapped to a qualitative label. These labels are assigned using the following thresholds:
@@ -84,6 +86,16 @@ template configuration and pass `-c <FILE>` to load it. See the [Configuration](
 
 The command outputs metrics for every member crate in compact JSON format by default. Use `-x` to also analyze external dependencies. You can narrow `-x` targets with `--external-scope` (requires `-x`), using selectors such as `pkg:<NAME>`, `pkg-prefix:<PREFIX>`, `crate:<NAME>`, `crate-prefix:<PFX>`, or `dep:<KEY>`; the option is repeatable and also accepts comma-separated values. Analyzing external crates can significantly increase processing time. When the `-a` flag is used, each crate also includes a `details.kind` field indicating whether it is part of the workspace or an external crate. Pipe to `jq` if you want it pretty printed. Use `-o yaml` for YAML output, `-o dot` for Graphviz or `-o mermaid` for Mermaid diagrams. When using `-o dot`, you can write the graph to a file and convert it with Graphviz: `cargo anatomy -o dot > graph.dot && dot -Tpng graph.dot -o graph.png`. Dependency arrows are labeled with the efferent couple count from the source crate when the `-a` flag is used. Graphviz and Mermaid diagrams can include individual type nodes when `--show-types-crates=<CRATE1,CRATE2>` is specified. Mermaid will only render the first 500 edges by default, so increase `maxEdges` in your [Mermaid configuration](https://mermaid.js.org/config/schema-docs/config.html#maxedges) if your graph is larger. Both Graphviz and Mermaid outputs omit dependency edges unless `-a` is supplied, so combining these formats with `-a` is recommended when you want to visualize the graph.
 Use `--show-types-crates-all` to expand all workspace crates with type details (experimental).
+
+### Source and dependency resolution
+
+Analysis starts at the library and binary targets listed by Cargo and follows
+their module declarations, including `#[path]` and resolvable `cfg_attr` attributes.
+The tool uses Cargo's enabled features when resolving external dependencies and
+uses default workspace features and local path dependencies in workspace-only
+mode. It evaluates host and test conditions and keeps code guarded by unknown
+custom cfg options when the source is available. Build scripts and custom
+compiler flags can supply conditions that source analysis cannot determine.
 
 ### Analyzing macro-generated code
 
@@ -190,7 +202,7 @@ Enable `RUST_LOG=info` to see progress logs during analysis.
   bad_min = 0.6        # min normalized distance considered bad
 ```
 
-Specify a path with `-c <FILE>` to use a different configuration, or omit the option to rely on these defaults.
+Specify a path with `-c <FILE>` to use a different configuration. Invalid numbers, output formats, and configuration files produce a nonzero exit status.
 
 ## Docker image
 

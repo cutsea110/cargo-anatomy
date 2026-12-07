@@ -2,6 +2,16 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Fixed
+
+- Resolve same-named types and imports using their Rust module and target scopes.
+- Use Cargo package identities and dependency aliases when resolving external references.
+- Follow module declarations from Cargo target roots and honor production cfg conditions.
+- Count unique classes on the dependent side of class relationships for both Ca and Ce.
+- Return a failure for invalid output formats, thresholds and configuration files.
+
 ## [0.8.0] - 2026-11-16
 ### Changed
 - **Breaking (library API):** the dependency map fields of `CrateDetail` (`internal_depends_on`, `internal_depended_by`, `external_depends_on`, `external_depended_by`) are now `BTreeMap` instead of `HashMap`.

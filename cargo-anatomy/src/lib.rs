@@ -6,14 +6,18 @@
 //! relational cohesion. These building blocks are used by the accompanying
 //! `cargo-anatomy` binary, but the functions are generic enough to be consumed
 //! by other tools as well.
-use log::{debug, info};
+mod analysis;
+mod source;
+mod workspace;
+
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::fs;
 use std::io;
 use std::panic::Location;
-use syn::{visit::Visit, File};
-use walkdir::WalkDir;
+use syn::File;
+
+pub use source::parse_package;
+pub use workspace::{analyze_cargo_packages, crate_target_name, PackageAnalysis};
 
 /// Wrap an error with file and line information.
 ///
@@ -61,25 +65,14 @@ macro_rules! loc_try {
 }
 
 fn has_test_attr(attrs: &[syn::Attribute]) -> bool {
-    attrs.iter().any(|a| {
-        if a.path().is_ident("test") {
-            true
-        } else if a.path().is_ident("cfg") {
-            match &a.meta {
-                syn::Meta::List(l) => l.tokens.to_string().contains("test"),
-                _ => false,
-            }
-        } else {
-            false
-        }
-    })
+    !source::Cfg::default().active(attrs)
 }
 
 /// Represents the kind of item defined within a crate.
 ///
 /// The variants correspond to common Rust constructs that can participate in
 /// dependency relationships.
-#[derive(Debug, Serialize, Clone)]
+#[derive(Debug, Serialize, Clone, Copy)]
 pub enum ClassKind {
     /// A `struct` definition.
     Struct,
@@ -96,7 +89,7 @@ pub enum ClassKind {
 /// Metadata about a type defined in a crate.
 #[derive(Debug, Serialize, Clone)]
 pub struct ClassInfo {
-    /// Name of the item as it appears in source.
+    /// Source name, qualified when needed to distinguish definitions.
     pub name: String,
     /// Kind of the item.
     pub kind: ClassKind,
@@ -125,9 +118,9 @@ pub struct Metrics {
     pub n: usize,
     /// Relational cohesion calculated as `(r + 1) / n`.
     pub h: f64,
-    /// Afferent coupling – external types depending on this crate.
+    /// Number of external classes that depend on any of this package's classes.
     pub ca: usize,
-    /// Efferent coupling – this crate's types depending on other workspace crates.
+    /// Number of classes in this package that depend on any external class.
     pub ce: usize,
     /// Abstraction ratio of traits to total types.
     pub a: f64,
@@ -137,6 +130,33 @@ pub struct Metrics {
     pub d: f64,
     /// Normalised distance from the main sequence.
     pub d_prime: f64,
+}
+
+impl Metrics {
+    fn from_counts(n: usize, r: usize, ca: usize, ce: usize, traits: usize) -> Self {
+        let (h, a) = if n == 0 {
+            (0.0, 0.0)
+        } else {
+            ((r as f64 + 1.0) / n as f64, traits as f64 / n as f64)
+        };
+        let i = if ca + ce == 0 {
+            0.0
+        } else {
+            ce as f64 / (ca + ce) as f64
+        };
+        let d_prime = (a + i - 1.0).abs();
+        Self {
+            n,
+            r,
+            h,
+            ca,
+            ce,
+            a,
+            i,
+            d: d_prime / 2f64.sqrt(),
+            d_prime,
+        }
+    }
 }
 
 /// Qualitative evaluation of a crate's level of abstraction.
@@ -211,6 +231,7 @@ pub struct MetricsResult {
 
 /// Groups together threshold values used when evaluating metrics.
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct EvaluationThresholds {
     /// Thresholds governing abstraction classification.
     #[serde(default)]
@@ -228,6 +249,7 @@ pub struct EvaluationThresholds {
 
 /// Top-level structure for configuration files.
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct Config {
     /// Threshold configuration for metric evaluation.
     #[serde(default)]
@@ -236,6 +258,7 @@ pub struct Config {
 
 /// Thresholds used when categorising a crate as abstract or concrete.
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct AbstractionThresholds {
     /// Minimum ratio of traits considered abstract.
     #[serde(default = "default_abstract_min")]
@@ -264,6 +287,7 @@ impl Default for AbstractionThresholds {
 
 /// Thresholds used to evaluate relational cohesion.
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct CohesionThresholds {
     /// Values greater than this are considered highly cohesive.
     #[serde(default = "default_high_gt")]
@@ -284,6 +308,7 @@ impl Default for CohesionThresholds {
 
 /// Thresholds used to categorise crate stability.
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct InstabilityThresholds {
     /// Minimum ratio considered unstable.
     #[serde(default = "default_unstable_min")]
@@ -312,6 +337,7 @@ impl Default for InstabilityThresholds {
 
 /// Thresholds for evaluating distance from the main sequence.
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct DistanceThresholds {
     /// Maximum normalised distance considered good.
     #[serde(default = "default_good_max")]
@@ -417,655 +443,235 @@ pub struct CrateDetail {
 /// Returns a mapping from type name to [`ClassKind`] together with the number of
 /// trait definitions encountered. Items marked as tests are ignored.
 pub fn collect_defined(files: &[File]) -> (HashMap<String, ClassKind>, usize) {
-    fn visit_items(
-        items: &[syn::Item],
-        defined: &mut HashMap<String, ClassKind>,
-        abstract_count: &mut usize,
-    ) {
-        for item in items {
-            match item {
-                syn::Item::Struct(item) if !has_test_attr(&item.attrs) => {
-                    defined.insert(item.ident.to_string(), ClassKind::Struct);
-                }
-                syn::Item::Enum(item) if !has_test_attr(&item.attrs) => {
-                    defined.insert(item.ident.to_string(), ClassKind::Enum);
-                }
-                syn::Item::Trait(item) if !has_test_attr(&item.attrs) => {
-                    defined.insert(item.ident.to_string(), ClassKind::Trait);
-                    *abstract_count += 1;
-                }
-                syn::Item::Type(item) if !has_test_attr(&item.attrs) => {
-                    defined.insert(item.ident.to_string(), ClassKind::TypeAlias);
-                }
-                syn::Item::Macro(item) if !has_test_attr(&item.attrs) => {
-                    if let Some(id) = &item.ident {
-                        defined.insert(id.to_string(), ClassKind::Macro);
-                    }
-                }
-                syn::Item::Mod(m) if !has_test_attr(&m.attrs) => {
-                    if let Some((_, items)) = &m.content {
-                        visit_items(items, defined, abstract_count);
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-
-    let mut defined = HashMap::new();
-    let mut abstract_count = 0usize;
-
-    for file in files {
-        if has_test_attr(&file.attrs) {
-            continue;
-        }
-        visit_items(&file.items, &mut defined, &mut abstract_count);
-    }
-    (defined, abstract_count)
+    let classes = analysis::definitions(files);
+    let traits = classes
+        .values()
+        .filter(|kind| matches!(kind, ClassKind::Trait))
+        .count();
+    (classes, traits)
 }
-/// Map method names to their return types for each `impl` block or trait.
-///
-/// The returned map uses `(impl_name, method_name)` as the key where
-/// `impl_name` is the type or trait that the method belongs to and the value
-/// is the return type. Test code is ignored.
+
+/// Map (owner, method) pairs to the return type name found in the syntax.
 pub fn collect_methods(files: &[File]) -> HashMap<(String, String), String> {
-    let mut map = HashMap::new();
-    fn ret_ty(output: &syn::ReturnType, self_ty: &str) -> Option<String> {
-        fn from_impl_trait(it: &syn::TypeImplTrait) -> Option<String> {
-            for b in &it.bounds {
-                if let syn::TypeParamBound::Trait(t) = b {
-                    if let Some(seg) = t.path.segments.last() {
-                        return Some(seg.ident.to_string());
+    let mut methods = HashMap::new();
+    walk_crate_items(files, |item| {
+        let mut add = |owner: &syn::Ident, sig: &syn::Signature, attrs: &[syn::Attribute]| {
+            if let syn::ReturnType::Type(_, output) = &sig.output {
+                if !has_test_attr(attrs) {
+                    if let Some(ty) = return_type_name(output, owner) {
+                        methods.insert((owner.to_string(), sig.ident.to_string()), ty);
                     }
                 }
             }
-            None
-        }
-
-        fn from_trait_object(obj: &syn::TypeTraitObject) -> Option<String> {
-            for b in &obj.bounds {
-                if let syn::TypeParamBound::Trait(t) = b {
-                    if let Some(seg) = t.path.segments.last() {
-                        return Some(seg.ident.to_string());
-                    }
-                }
-            }
-            None
-        }
-
-        fn from_path(p: &syn::Path, self_ty: &str) -> Option<String> {
-            if let Some(last) = p.segments.last() {
-                if let syn::PathArguments::AngleBracketed(args) = &last.arguments {
-                    for arg in &args.args {
-                        if let syn::GenericArgument::Type(t) = arg {
-                            if let Some(name) = from_type(t, self_ty) {
-                                return Some(name);
+        };
+        match item {
+            syn::Item::Impl(item) => {
+                if let syn::Type::Path(owner) = &*item.self_ty {
+                    if let Some(owner) = owner.path.segments.last() {
+                        for method in &item.items {
+                            if let syn::ImplItem::Fn(method) = method {
+                                add(&owner.ident, &method.sig, &method.attrs);
                             }
                         }
                     }
                 }
             }
-            p.segments.last().map(|s| {
-                if s.ident == "Self" {
-                    self_ty.to_string()
-                } else {
-                    s.ident.to_string()
-                }
-            })
-        }
-
-        fn from_type(ty: &syn::Type, self_ty: &str) -> Option<String> {
-            match ty {
-                syn::Type::Path(p) => from_path(&p.path, self_ty),
-                syn::Type::Reference(r) => from_type(&r.elem, self_ty),
-                syn::Type::ImplTrait(it) => from_impl_trait(it),
-                syn::Type::TraitObject(obj) => from_trait_object(obj),
-                syn::Type::Paren(p) => from_type(&p.elem, self_ty),
-                syn::Type::Group(g) => from_type(&g.elem, self_ty),
-                syn::Type::Ptr(p) => from_type(&p.elem, self_ty),
-                _ => None,
-            }
-        }
-
-        match output {
-            syn::ReturnType::Type(_, ty) => from_type(ty, self_ty),
-            _ => None,
-        }
-    }
-
-    for file in files {
-        if has_test_attr(&file.attrs) {
-            continue;
-        }
-        for item in &file.items {
-            match item {
-                syn::Item::Impl(imp) if !has_test_attr(&imp.attrs) => {
-                    if let syn::Type::Path(tp) = &*imp.self_ty {
-                        if let Some(seg) = tp.path.segments.last() {
-                            let self_ty = seg.ident.to_string();
-                            for item in &imp.items {
-                                if let syn::ImplItem::Fn(m) = item {
-                                    if has_test_attr(&m.attrs) {
-                                        continue;
-                                    }
-                                    if let Some(ret) = ret_ty(&m.sig.output, &self_ty) {
-                                        map.insert((self_ty.clone(), m.sig.ident.to_string()), ret);
-                                    }
-                                }
-                            }
-                        }
+            syn::Item::Trait(item) => {
+                for method in &item.items {
+                    if let syn::TraitItem::Fn(method) = method {
+                        add(&item.ident, &method.sig, &method.attrs);
                     }
                 }
-                syn::Item::Trait(t) if !has_test_attr(&t.attrs) => {
-                    let trait_name = t.ident.to_string();
-                    for item in &t.items {
-                        if let syn::TraitItem::Fn(m) = item {
-                            if has_test_attr(&m.attrs) {
-                                continue;
-                            }
-                            if let Some(ret) = ret_ty(&m.sig.output, &trait_name) {
-                                map.insert((trait_name.clone(), m.sig.ident.to_string()), ret);
-                            }
-                        }
-                    }
-                }
-                _ => {}
             }
+            _ => {}
         }
-    }
-
-    map
+    });
+    methods
 }
-/// Collect trait inheritance information for each trait.
-///
-/// Returns a map from trait name to the list of traits it declares as
-/// supertraits. Test code is ignored.
+
+fn return_type_name(ty: &syn::Type, owner: &syn::Ident) -> Option<String> {
+    match ty {
+        syn::Type::Path(path) => {
+            let last = path.path.segments.last()?;
+            if let syn::PathArguments::AngleBracketed(args) = &last.arguments {
+                if let Some(name) = args.args.iter().find_map(|arg| match arg {
+                    syn::GenericArgument::Type(ty) => return_type_name(ty, owner),
+                    _ => None,
+                }) {
+                    return Some(name);
+                }
+            }
+            let name = if last.ident == "Self" {
+                owner
+            } else {
+                &last.ident
+            };
+            Some(name.to_string())
+        }
+        syn::Type::Reference(ty) => return_type_name(&ty.elem, owner),
+        syn::Type::Ptr(ty) => return_type_name(&ty.elem, owner),
+        syn::Type::Paren(ty) => return_type_name(&ty.elem, owner),
+        syn::Type::Group(ty) => return_type_name(&ty.elem, owner),
+        syn::Type::TraitObject(ty) => ty.bounds.iter().find_map(bound_name),
+        syn::Type::ImplTrait(ty) => ty.bounds.iter().find_map(bound_name),
+        _ => None,
+    }
+}
+
+fn bound_name(bound: &syn::TypeParamBound) -> Option<String> {
+    let syn::TypeParamBound::Trait(bound) = bound else {
+        return None;
+    };
+    Some(bound.path.segments.last()?.ident.to_string())
+}
+
+/// Collect the syntactic names of the supertraits declared by each trait.
 pub fn collect_trait_bounds(files: &[File]) -> HashMap<String, Vec<String>> {
-    let mut map = HashMap::new();
-    for file in files {
-        if has_test_attr(&file.attrs) {
-            continue;
+    let mut bounds = HashMap::new();
+    walk_crate_items(files, |item| {
+        if let syn::Item::Trait(item) = item {
+            bounds.insert(
+                item.ident.to_string(),
+                item.supertraits.iter().filter_map(bound_name).collect(),
+            );
         }
-        for item in &file.items {
-            if let syn::Item::Trait(t) = item {
-                if has_test_attr(&t.attrs) {
-                    continue;
-                }
-                let name = t.ident.to_string();
-                let mut bounds = Vec::new();
-                for b in &t.supertraits {
-                    if let syn::TypeParamBound::Trait(tb) = b {
-                        if let Some(seg) = tb.path.segments.last() {
-                            bounds.push(seg.ident.to_string());
-                        }
-                    }
-                }
-                map.insert(name, bounds);
-            }
-        }
-    }
-    map
+    });
+    bounds
 }
 
-/// Collect re-exported items from workspace crates.
+/// Collect named re-exports from the supplied crate names.
 ///
-/// Returns a map from the re-exported name to the originating crate and the
-/// original identifier.
+/// Each entry maps the local name to its originating crate and identifier.
 pub fn collect_reexports(
     files: &[File],
     workspace: &HashSet<String>,
 ) -> HashMap<String, (String, String)> {
-    struct ReexportVisitor<'a> {
-        workspace: &'a HashSet<String>,
-        map: HashMap<String, (String, String)>,
-    }
-
-    fn handle_use_tree(
-        tree: &syn::UseTree,
-        first: Option<String>,
-        workspace: &HashSet<String>,
-        map: &mut HashMap<String, (String, String)>,
-    ) {
-        match tree {
-            syn::UseTree::Path(p) => {
-                let root = first.clone().unwrap_or_else(|| p.ident.to_string());
-                handle_use_tree(&p.tree, Some(root), workspace, map);
-            }
-            syn::UseTree::Name(n) => {
-                if let Some(r) = &first {
-                    if workspace.contains(r) {
-                        map.insert(n.ident.to_string(), (r.clone(), n.ident.to_string()));
+    let mut reexports = HashMap::new();
+    walk_crate_items(files, |item| {
+        if let syn::Item::Use(item) = item {
+            if !matches!(item.vis, syn::Visibility::Inherited) {
+                analysis::visit_imports(&item.tree, &mut Vec::new(), &mut |path, alias| {
+                    if let (Some(root), Some(alias)) = (path.first(), alias) {
+                        if workspace.contains(root) {
+                            if let Some(name) = path.last() {
+                                reexports.insert(alias, (root.clone(), name.clone()));
+                            }
+                        }
                     }
-                }
-            }
-            syn::UseTree::Rename(rn) => {
-                let root = first
-                    .as_ref()
-                    .cloned()
-                    .unwrap_or_else(|| rn.ident.to_string());
-                if workspace.contains(&root) {
-                    map.insert(rn.rename.to_string(), (root, rn.ident.to_string()));
-                }
-            }
-            syn::UseTree::Group(g) => {
-                for t in &g.items {
-                    handle_use_tree(t, first.clone(), workspace, map);
-                }
-            }
-            syn::UseTree::Glob(_) => {}
-        }
-    }
-
-    impl<'ast> Visit<'ast> for ReexportVisitor<'_> {
-        fn visit_item_mod(&mut self, i: &'ast syn::ItemMod) {
-            if has_test_attr(&i.attrs) {
-                return;
-            }
-            syn::visit::visit_item_mod(self, i);
-        }
-
-        fn visit_item_use(&mut self, i: &'ast syn::ItemUse) {
-            if has_test_attr(&i.attrs) {
-                return;
-            }
-            if matches!(i.vis, syn::Visibility::Inherited) {
-                syn::visit::visit_item_use(self, i);
-                return;
-            }
-            handle_use_tree(&i.tree, None, self.workspace, &mut self.map);
-            syn::visit::visit_item_use(self, i);
-        }
-    }
-
-    let mut visitor = ReexportVisitor {
-        workspace,
-        map: HashMap::new(),
-    };
-
-    for file in files {
-        if has_test_attr(&file.attrs) {
-            continue;
-        }
-        visitor.visit_file(file);
-    }
-
-    visitor.map
-}
-/// Parse all Rust source files belonging to the given package.
-fn package_source_dirs(package: &cargo_metadata::Package) -> HashSet<std::path::PathBuf> {
-    let manifest_dir = package.manifest_path.parent().unwrap();
-    let mut dirs = HashSet::new();
-    for target in &package.targets {
-        if target.kind.iter().any(|k| {
-            matches!(
-                k,
-                cargo_metadata::TargetKind::Lib | cargo_metadata::TargetKind::Bin
-            )
-        }) {
-            if let Some(parent) = std::path::Path::new(&target.src_path).parent() {
-                dirs.insert(parent.to_path_buf());
+                });
             }
         }
-    }
-    if dirs.is_empty() {
-        dirs.insert(manifest_dir.join("src").into());
-    }
-    dirs
+    });
+    reexports
 }
 
-fn parse_dir(dir: &std::path::Path) -> Result<Vec<File>, Box<dyn std::error::Error>> {
-    let mut files = Vec::new();
-    for entry in WalkDir::new(dir) {
-        let entry = crate::loc_try!(entry);
-        if entry.file_type().is_file()
-            && entry.path().extension().map(|s| s == "rs").unwrap_or(false)
-        {
-            if entry.path().components().any(|c| c.as_os_str() == "tests") {
+fn walk_crate_items(files: &[File], mut visit: impl FnMut(&syn::Item)) {
+    fn walk(items: &[syn::Item], visit: &mut impl FnMut(&syn::Item)) {
+        for item in items {
+            if has_test_attr(source::item_attrs(item)) {
                 continue;
             }
-            debug!("parsing {}", entry.path().display());
-            let content = crate::loc_try!(fs::read_to_string(entry.path()));
-            let file = crate::loc_try!(syn::parse_file(&content));
-            files.push(file);
+            visit(item);
+            if let syn::Item::Mod(item) = item {
+                if let Some((_, items)) = &item.content {
+                    walk(items, visit);
+                }
+            }
         }
     }
-    Ok(files)
+
+    for file in files {
+        if !has_test_attr(&file.attrs) {
+            walk(&file.items, &mut visit);
+        }
+    }
 }
 
-/// Parse all Rust source files belonging to the given package.
-///
-/// Every library or binary target's source directory is scanned (or `src/` when
-/// no targets declare a path) and any `.rs` files found are parsed into
-/// [`syn::File`] structures. Files located under a `tests` directory are skipped
-/// since Cargo treats integration tests as separate crates.
-/// Returns the parsed files.
-pub fn parse_package(
-    package: &cargo_metadata::Package,
-) -> Result<Vec<File>, Box<dyn std::error::Error>> {
-    info!("reading crate {}", package.name);
-    let mut files = Vec::new();
-    for dir in package_source_dirs(package) {
-        files.extend(parse_dir(&dir)?);
-    }
-    Ok(files)
-}
-/// Parse a package's source files and compute metrics.
-///
-/// The provided `workspace_types` should contain class names from all crates in
-/// the workspace so that internal and external references are classified
-/// correctly. Returns the computed [`Metrics`] for the package.
+/// Parse a package's source files and compute metrics with the standalone analyzer.
 pub fn analyze_package(
     package: &cargo_metadata::Package,
     workspace_types: &HashSet<String>,
 ) -> Result<Metrics, Box<dyn std::error::Error>> {
-    let files = crate::loc_try!(parse_package(package));
-    Ok(analyze_files(&files, workspace_types))
+    let host = source::Host::detect();
+    let cfg = source::Cfg {
+        features: Some(source::default_features(package)),
+        host: Some(&host),
+    };
+    let targets = source::parse_targets(package, &cfg)?;
+    let input = analysis::CrateInput {
+        name: package.name.to_string(),
+        kind: CrateKind::Workspace,
+        library: targets
+            .iter()
+            .position(|(target, _)| source::is_library(target)),
+        targets: targets
+            .iter()
+            .map(|(target, file)| analysis::TargetInput {
+                name: target.name.clone(),
+                files: vec![file],
+            })
+            .collect(),
+        dependencies: HashMap::new(),
+    };
+    Ok(
+        analysis::analyze(&[input], &EvaluationThresholds::default(), workspace_types)
+            .pop()
+            .expect("one result for the package")
+            .metrics,
+    )
 }
-/// Analyze parsed files to produce package metrics.
+
+/// Analyze syntax trees sharing a crate root to produce package metrics.
 ///
-/// `workspace_types` should contain all type names defined in the workspace so
-/// references can be counted as internal or external.
+/// The standalone API can identify external classes by name through `workspace_types`.
+/// Use [analyze_cargo_packages] to resolve dependencies with Cargo package identities.
 pub fn analyze_files(files: &[File], workspace_types: &HashSet<String>) -> Metrics {
-    debug!("collecting definitions from {} files", files.len());
-    let (defined, abstract_count) = collect_defined(files);
-
-    let class_count = defined.len();
-
-    let mut visitor = RefVisitor {
-        defined: &defined,
-        workspace: workspace_types,
-        internal: 0,
-        external: 0,
-    };
-    for file in files {
-        visitor.visit_file(file);
-    }
-
-    let n = class_count;
-    let r = visitor.internal;
-    let ca = 0usize; // not computed in this function
-    let ce = visitor.external;
-
-    let h = if n > 0 {
-        (r as f64 + 1.0) / n as f64
-    } else {
-        0.0
-    };
-    let a = if n > 0 {
-        abstract_count as f64 / n as f64
-    } else {
-        0.0
-    };
-    let i = if ca + ce > 0 {
-        ce as f64 / (ca + ce) as f64
-    } else {
-        0.0
-    };
-    let d_prime = (a + i - 1.0).abs();
-    let d = d_prime / 2f64.sqrt();
-
-    debug!(
-        "metrics: N={} R={} Ca={} Ce={} A={:.3} I={:.3} D={:.3} D'={:.3}",
-        n, r, ca, ce, a, i, d, d_prime
-    );
-
-    Metrics {
-        r,
-        n,
-        h,
-        ca,
-        ce,
-        a,
-        i,
-        d,
-        d_prime,
-    }
+    analysis::legacy(
+        [("", files)],
+        workspace_types,
+        &EvaluationThresholds::default(),
+    )
+    .remove("")
+    .unwrap()
+    .metrics
 }
 
 /// Analyse multiple crates together so cross-crate dependencies can be counted.
-///
-/// Each tuple contains the crate name and its parsed source files.
-/// Only the [`Metrics`] for each crate are returned.
 pub fn analyze_workspace(crates: &[(String, Vec<File>)]) -> HashMap<String, Metrics> {
     analyze_workspace_with_thresholds(crates, &EvaluationThresholds::default())
 }
 
 /// Analyse multiple crates together using custom evaluation thresholds.
-///
-/// Returns only the [`Metrics`] for each crate.
 pub fn analyze_workspace_with_thresholds(
     crates: &[(String, Vec<File>)],
-    t: &EvaluationThresholds,
+    thresholds: &EvaluationThresholds,
 ) -> HashMap<String, Metrics> {
-    analyze_workspace_details_with_thresholds(crates, t)
+    analyze_workspace_details_with_thresholds(crates, thresholds)
         .into_iter()
-        .map(|(k, v)| (k, v.metrics))
+        .map(|(name, detail)| (name, detail.metrics))
         .collect()
 }
 
-/// Produce full [`CrateDetail`] information for multiple crates.
-///
-/// This performs a deeper analysis than [`analyze_workspace`] by tracking
-/// type-level dependencies between crates.
+/// Produce full [CrateDetail] information for multiple crates.
 pub fn analyze_workspace_details(crates: &[(String, Vec<File>)]) -> HashMap<String, CrateDetail> {
     analyze_workspace_details_with_thresholds(crates, &EvaluationThresholds::default())
 }
 
-/// Produce full [`CrateDetail`] information for multiple crates using custom thresholds.
+/// Analyze syntax trees grouped by crate, with files in each group sharing a root.
+///
+/// Use [analyze_cargo_packages] for separate library and binary roots and
+/// dependencies declared under Cargo aliases.
 pub fn analyze_workspace_details_with_thresholds(
     crates: &[(String, Vec<File>)],
-    t: &EvaluationThresholds,
+    thresholds: &EvaluationThresholds,
 ) -> HashMap<String, CrateDetail> {
-    debug!("analysing {} crates", crates.len());
-
-    let workspace_crates: HashSet<String> = crates.iter().map(|(name, _)| name.clone()).collect();
-
-    let mut crate_defined = HashMap::new();
-    let mut crate_abstract = HashMap::new();
-    let mut crate_reexports: HashMap<String, HashMap<String, (String, String)>> = HashMap::new();
-    let mut method_map: HashMap<(String, String), String> = HashMap::new();
-    let mut trait_bounds: HashMap<String, Vec<String>> = HashMap::new();
-
-    for (name, files) in crates {
-        let (defined, abstract_count) = collect_defined(files);
-        let methods = collect_methods(files);
-        let bounds = collect_trait_bounds(files);
-        let reexports = collect_reexports(files, &workspace_crates);
-        method_map.extend(methods);
-        for (k, v) in bounds {
-            trait_bounds.insert(k, v);
-        }
-        crate_defined.insert(name.clone(), defined);
-        crate_abstract.insert(name.clone(), abstract_count);
-        crate_reexports.insert(name.clone(), reexports);
-    }
-
-    let mut internal_refs: HashMap<String, HashMap<String, HashSet<String>>> = HashMap::new();
-    let mut external_refs: HashMap<String, HashMap<String, HashMap<String, HashSet<String>>>> =
-        HashMap::new();
-
-    for (name, files) in crates {
-        let defined = crate_defined.get(name).unwrap();
-        let mut visitor = DetailVisitor {
-            current: None,
-            defined,
-            crate_name: name,
-            workspace_crates: &workspace_crates,
-            all_defined: &crate_defined,
-            reexports: &crate_reexports,
-            imports: HashMap::new(),
-            internal: HashMap::new(),
-            external: HashMap::new(),
-            methods: &method_map,
-            trait_bounds: &trait_bounds,
-        };
-        for f in files {
-            visitor.visit_file(f);
-        }
-        internal_refs.insert(name.clone(), visitor.internal);
-        external_refs.insert(name.clone(), visitor.external);
-    }
-
-    let mut internal_rev: HashMap<String, HashMap<String, HashSet<String>>> = HashMap::new();
-    for (crate_name, map) in &internal_refs {
-        for (from, tos) in map {
-            for to in tos {
-                internal_rev
-                    .entry(crate_name.clone())
-                    .or_default()
-                    .entry(to.clone())
-                    .or_default()
-                    .insert(from.clone());
-            }
-        }
-    }
-
-    let mut external_rev: HashMap<String, HashMap<String, HashMap<String, HashSet<String>>>> =
-        HashMap::new();
-    for (src_crate, map) in &external_refs {
-        for (from, crates_map) in map {
-            for (target_crate, types) in crates_map {
-                for ty in types {
-                    external_rev
-                        .entry(target_crate.clone())
-                        .or_default()
-                        .entry(ty.clone())
-                        .or_default()
-                        .entry(src_crate.clone())
-                        .or_default()
-                        .insert(from.clone());
-                }
-            }
-        }
-    }
-
-    let mut result = HashMap::new();
-    for (name, _) in crates {
-        let n = crate_defined.get(name).map(|s| s.len()).unwrap_or(0);
-        let r = internal_refs
-            .get(name)
-            .map(|m| m.values().map(|s| s.len()).sum())
-            .unwrap_or(0);
-
-        let mut ce_set = HashSet::new();
-        if let Some(map) = external_refs.get(name) {
-            for crate_map in map.values() {
-                for (c, types) in crate_map {
-                    for ty in types {
-                        ce_set.insert(format!("{}::{}", c, ty));
-                    }
-                }
-            }
-        }
-        let ce = ce_set.len();
-
-        let mut ca_set = HashSet::new();
-        if let Some(map) = external_rev.get(name) {
-            for crate_map in map.values() {
-                for (c, from_set) in crate_map {
-                    for src in from_set {
-                        ca_set.insert(format!("{}::{}", c, src));
-                    }
-                }
-            }
-        }
-        let ca = ca_set.len();
-
-        let a_count = *crate_abstract.get(name).unwrap_or(&0);
-        let h = if n > 0 {
-            (r as f64 + 1.0) / n as f64
-        } else {
-            0.0
-        };
-        let a = if n > 0 {
-            a_count as f64 / n as f64
-        } else {
-            0.0
-        };
-        let i = if ca + ce > 0 {
-            ce as f64 / (ca + ce) as f64
-        } else {
-            0.0
-        };
-        let d_prime = (a + i - 1.0).abs();
-        let d = d_prime / 2f64.sqrt();
-
-        let mut classes: Vec<ClassInfo> = crate_defined
-            .get(name)
-            .unwrap()
+    analysis::legacy(
+        crates
             .iter()
-            .map(|(n, k)| ClassInfo {
-                name: n.clone(),
-                kind: k.clone(),
-            })
-            .collect();
-        classes.sort_by(|a, b| a.name.cmp(&b.name));
-
-        // Sorted containers keep the serialised output stable across runs.
-        let sorted_vec = |set: &HashSet<String>| {
-            set.iter()
-                .filter(|t| *t != DetailVisitor::ROOT_ITEM)
-                .cloned()
-                .collect::<BTreeSet<_>>()
-                .into_iter()
-                .collect::<Vec<_>>()
-        };
-
-        let to_vec_map = |map: &HashMap<String, HashSet<String>>| {
-            map.iter()
-                .filter(|(k, _)| *k != DetailVisitor::ROOT_ITEM)
-                .map(|(k, v)| (k.clone(), sorted_vec(v)))
-                .filter(|(_, v)| !v.is_empty())
-                .collect::<BTreeMap<_, _>>()
-        };
-
-        let to_vec_nested = |map: &HashMap<String, HashMap<String, HashSet<String>>>| {
-            map.iter()
-                .filter(|(k, _)| *k != DetailVisitor::ROOT_ITEM)
-                .map(|(k, v)| {
-                    (
-                        k.clone(),
-                        v.iter()
-                            .filter(|(k2, _)| *k2 != DetailVisitor::ROOT_ITEM)
-                            .map(|(k2, set)| (k2.clone(), sorted_vec(set)))
-                            .filter(|(_, v)| !v.is_empty())
-                            .collect::<BTreeMap<_, _>>(),
-                    )
-                })
-                .filter(|(_, v)| !v.is_empty())
-                .collect::<BTreeMap<_, _>>()
-        };
-
-        result.insert(name.clone(), {
-            let metrics = Metrics {
-                r,
-                n,
-                h,
-                ca,
-                ce,
-                a,
-                i,
-                d,
-                d_prime,
-            };
-            CrateDetail {
-                kind: CrateKind::Workspace,
-                metrics: metrics.clone(),
-                evaluation: evaluate_metrics_with(&metrics, t),
-                classes,
-                internal_depends_on: to_vec_map(internal_refs.get(name).unwrap_or(&HashMap::new())),
-                internal_depended_by: to_vec_map(internal_rev.get(name).unwrap_or(&HashMap::new())),
-                external_depends_on: to_vec_nested(
-                    external_refs.get(name).unwrap_or(&HashMap::new()),
-                ),
-                external_depended_by: to_vec_nested(
-                    external_rev.get(name).unwrap_or(&HashMap::new()),
-                ),
-            }
-        });
-    }
-
-    result
+            .map(|(name, files)| (name.as_str(), files.as_slice())),
+        &HashSet::new(),
+        thresholds,
+    )
 }
 
 /// Detect cycles in the crate dependency graph.
@@ -1168,519 +774,15 @@ pub fn dependency_cycles(details: &HashMap<String, CrateDetail>) -> Vec<Vec<Stri
     result_vec
 }
 
-struct RefVisitor<'a> {
-    defined: &'a HashMap<String, ClassKind>,
-    workspace: &'a HashSet<String>,
-    internal: usize,
-    external: usize,
-}
-
-impl<'ast> Visit<'ast> for RefVisitor<'_> {
-    fn visit_path(&mut self, node: &'ast syn::Path) {
-        if let Some(seg) = node.segments.last() {
-            let name = seg.ident.to_string();
-            if self.defined.contains_key(&name) {
-                self.internal += 1;
-            } else if self.workspace.contains(&name) {
-                self.external += 1;
-            }
-        }
-        syn::visit::visit_path(self, node);
-    }
-}
-
-struct DetailVisitor<'a> {
-    current: Option<String>,
-    defined: &'a HashMap<String, ClassKind>,
-    crate_name: &'a str,
-    workspace_crates: &'a HashSet<String>,
-    all_defined: &'a HashMap<String, HashMap<String, ClassKind>>,
-    reexports: &'a HashMap<String, HashMap<String, (String, String)>>,
-    /// Map of imported identifiers to their originating crate and original name.
-    ///
-    /// The key is the local identifier introduced by a `use` statement. The
-    /// value is a tuple of `(root crate, original identifier)` where either
-    /// element may be `None` if it cannot be resolved.
-    imports: HashMap<String, (Option<String>, Option<String>)>,
-    internal: HashMap<String, HashSet<String>>, // from -> to
-    external: HashMap<String, HashMap<String, HashSet<String>>>, // from -> crate -> types
-    methods: &'a HashMap<(String, String), String>,
-    trait_bounds: &'a HashMap<String, Vec<String>>,
-}
-
-impl<'ast> Visit<'ast> for DetailVisitor<'_> {
-    fn visit_file(&mut self, i: &'ast syn::File) {
-        if has_test_attr(&i.attrs) {
-            return;
-        }
-        syn::visit::visit_file(self, i);
-    }
-    fn visit_item_struct(&mut self, i: &'ast syn::ItemStruct) {
-        if has_test_attr(&i.attrs) {
-            return;
-        }
-        let name = i.ident.to_string();
-        self.current = Some(name);
-        syn::visit::visit_item_struct(self, i);
-        self.current = None;
-    }
-    fn visit_item_enum(&mut self, i: &'ast syn::ItemEnum) {
-        if has_test_attr(&i.attrs) {
-            return;
-        }
-        let name = i.ident.to_string();
-        self.current = Some(name);
-        syn::visit::visit_item_enum(self, i);
-        self.current = None;
-    }
-    fn visit_item_trait(&mut self, i: &'ast syn::ItemTrait) {
-        if has_test_attr(&i.attrs) {
-            return;
-        }
-        let name = i.ident.to_string();
-        self.current = Some(name);
-        syn::visit::visit_item_trait(self, i);
-        self.current = None;
-    }
-    fn visit_item_type(&mut self, i: &'ast syn::ItemType) {
-        if has_test_attr(&i.attrs) {
-            return;
-        }
-        let name = i.ident.to_string();
-        self.current = Some(name);
-        syn::visit::visit_item_type(self, i);
-        self.current = None;
-    }
-    fn visit_item_const(&mut self, i: &'ast syn::ItemConst) {
-        if has_test_attr(&i.attrs) {
-            return;
-        }
-        let name = i.ident.to_string();
-        self.current = Some(name);
-        syn::visit::visit_item_const(self, i);
-        self.current = None;
-    }
-    fn visit_item_static(&mut self, i: &'ast syn::ItemStatic) {
-        if has_test_attr(&i.attrs) {
-            return;
-        }
-        let name = i.ident.to_string();
-        self.current = Some(name);
-        syn::visit::visit_item_static(self, i);
-        self.current = None;
-    }
-    fn visit_item_impl(&mut self, i: &'ast syn::ItemImpl) {
-        if has_test_attr(&i.attrs) {
-            return;
-        }
-        if let syn::Type::Path(tp) = &*i.self_ty {
-            if let Some(seg) = tp.path.segments.last() {
-                let name = seg.ident.to_string();
-                if self.defined.contains_key(&name) {
-                    self.current = Some(name);
-                    syn::visit::visit_item_impl(self, i);
-                    self.current = None;
-                    return;
-                }
-            }
-        }
-        syn::visit::visit_item_impl(self, i);
-    }
-    fn visit_item_fn(&mut self, i: &'ast syn::ItemFn) {
-        if has_test_attr(&i.attrs) {
-            return;
-        }
-        let name = i.sig.ident.to_string();
-        self.current = Some(name);
-        syn::visit::visit_item_fn(self, i);
-        self.current = None;
-    }
-    fn visit_item_mod(&mut self, i: &'ast syn::ItemMod) {
-        if has_test_attr(&i.attrs) {
-            return;
-        }
-        syn::visit::visit_item_mod(self, i);
-    }
-    fn visit_item_use(&mut self, i: &'ast syn::ItemUse) {
-        fn handle(
-            tree: &syn::UseTree,
-            first: Option<String>,
-            ws: &HashSet<String>,
-            all_def: &HashMap<String, HashMap<String, ClassKind>>,
-            map: &mut HashMap<String, (Option<String>, Option<String>)>,
-        ) {
-            match tree {
-                syn::UseTree::Path(p) => {
-                    let root = first.clone().unwrap_or_else(|| p.ident.to_string());
-                    handle(&p.tree, Some(root), ws, all_def, map);
-                }
-                syn::UseTree::Name(n) => {
-                    // When `first` is `None`, the use statement is importing a
-                    // crate without an alias (e.g. `use foo;`). In this case
-                    // `path_root` can resolve the crate directly, so we only
-                    // track names when they appear as part of a path with a
-                    // prefix.
-                    if let Some(r) = &first {
-                        if ws.contains(r) {
-                            map.insert(
-                                n.ident.to_string(),
-                                (Some(r.clone()), Some(n.ident.to_string())),
-                            );
-                        } else {
-                            map.insert(n.ident.to_string(), (None, None));
-                        }
-                    }
-                }
-                syn::UseTree::Rename(rn) => {
-                    let root = first
-                        .as_ref()
-                        .cloned()
-                        .unwrap_or_else(|| rn.ident.to_string());
-                    if ws.contains(&root) {
-                        map.insert(
-                            rn.rename.to_string(),
-                            (Some(root), Some(rn.ident.to_string())),
-                        );
-                    } else {
-                        map.insert(rn.rename.to_string(), (None, None));
-                    }
-                }
-                syn::UseTree::Group(g) => {
-                    for t in &g.items {
-                        handle(t, first.clone(), ws, all_def, map);
-                    }
-                }
-                syn::UseTree::Glob(_) => {
-                    if let Some(r) = &first {
-                        if ws.contains(r) {
-                            if let Some(defs) = all_def.get(r) {
-                                for name in defs.keys() {
-                                    map.insert(name.clone(), (Some(r.clone()), Some(name.clone())));
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        handle(
-            &i.tree,
-            None,
-            self.workspace_crates,
-            self.all_defined,
-            &mut self.imports,
-        );
-        syn::visit::visit_item_use(self, i);
-    }
-    fn visit_path(&mut self, node: &'ast syn::Path) {
-        if let Some(root) = self.path_root(node) {
-            let name = self.dependency_name(node, &root);
-            self.record_use(name, Some(root));
-        } else if let Some(first) = node.segments.first() {
-            let first = first.ident.to_string();
-            if self.defined.contains_key(&first) {
-                let root = self.crate_name.to_string();
-                let name = self.dependency_name(node, &root);
-                self.record_use(name, Some(root));
-            } else if let Some(seg) = node.segments.last() {
-                self.record_use(seg.ident.to_string(), None);
-            }
-        }
-        syn::visit::visit_path(self, node);
-    }
-
-    fn visit_expr_call(&mut self, node: &'ast syn::ExprCall) {
-        syn::visit::visit_expr_call(self, node);
-    }
-
-    fn visit_expr_macro(&mut self, node: &'ast syn::ExprMacro) {
-        if let Some(seg) = node.mac.path.segments.last() {
-            let name = seg.ident.to_string();
-            let root = self.path_root(&node.mac.path);
-            self.record_use(name, root);
-        }
-        syn::visit::visit_expr_macro(self, node);
-    }
-
-    fn visit_item_macro(&mut self, i: &'ast syn::ItemMacro) {
-        if i.ident.is_none() {
-            if let Some(seg) = i.mac.path.segments.last() {
-                let name = seg.ident.to_string();
-                let root = self.path_root(&i.mac.path);
-                self.record_use(name, root);
-            }
-        }
-        syn::visit::visit_item_macro(self, i);
-    }
-
-    fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
-        if let Some((receiver_ty, root)) = self.infer_expr_type(&node.receiver) {
-            self.record_use(receiver_ty, root);
-        }
-        syn::visit::visit_expr_method_call(self, node);
-    }
-}
-
-impl<'a> DetailVisitor<'a> {
-    fn known_symbol(&self, root: &str, ident: &str) -> bool {
-        self.all_defined
-            .get(root)
-            .is_some_and(|defs| defs.contains_key(ident))
-            || self
-                .reexports
-                .get(root)
-                .is_some_and(|defs| defs.contains_key(ident))
-    }
-
-    fn dependency_name(&self, path: &syn::Path, root: &str) -> String {
-        let first_ident = path
-            .segments
-            .first()
-            .map(|s| s.ident.to_string())
-            .unwrap_or_default();
-        if let Some((Some(import_root), Some(orig))) = self.imports.get(&first_ident) {
-            if import_root == root && (path.segments.len() == 1 || self.known_symbol(root, orig)) {
-                return orig.clone();
-            }
-        }
-
-        let mut chosen = None;
-        let skip = match path.segments.first().map(|s| s.ident.to_string()) {
-            Some(first)
-                if first == root || first == "crate" || first == "self" || first == "super" =>
-            {
-                1
-            }
-            _ => 0,
-        };
-        for seg in path.segments.iter().skip(skip) {
-            let ident = seg.ident.to_string();
-            if self.known_symbol(root, &ident) {
-                chosen = Some(ident);
-            }
-        }
-
-        chosen.unwrap_or_else(|| {
-            path.segments
-                .last()
-                .map(|s| s.ident.to_string())
-                .unwrap_or_default()
-        })
-    }
-
-    fn path_root(&self, path: &syn::Path) -> Option<String> {
-        if let Some(first) = path.segments.first() {
-            let ident = first.ident.to_string();
-            match ident.as_str() {
-                "crate" | "self" | "super" => Some(self.crate_name.to_string()),
-                _ => {
-                    if self.workspace_crates.contains(&ident) {
-                        Some(ident)
-                    } else if let Some((Some(root), _)) = self.imports.get(&ident) {
-                        Some(root.clone())
-                    } else {
-                        None
-                    }
-                }
-            }
-        } else {
-            None
-        }
-    }
-
-    const ROOT_ITEM: &'static str = "__crate_root";
-
-    fn record_use(&mut self, name: String, root: Option<String>) {
-        let current = self
-            .current
-            .clone()
-            .unwrap_or_else(|| Self::ROOT_ITEM.to_string());
-
-        if name == current && root.as_deref().is_none_or(|r| r == self.crate_name) {
-            return;
-        }
-
-        match root {
-            Some(ref r) if r == self.crate_name => {
-                if self.defined.contains_key(&name) {
-                    self.internal
-                        .entry(current.clone())
-                        .or_default()
-                        .insert(name);
-                } else if let Some((target_crate, target_name)) = self
-                    .reexports
-                    .get(self.crate_name)
-                    .and_then(|m| m.get(&name))
-                    .cloned()
-                {
-                    if self.workspace_crates.contains(&target_crate)
-                        && target_crate != self.crate_name
-                    {
-                        self.external
-                            .entry(current.clone())
-                            .or_default()
-                            .entry(target_crate)
-                            .or_default()
-                            .insert(target_name);
-                    }
-                }
-            }
-            Some(ref r) => {
-                if self.workspace_crates.contains(r) && r != self.crate_name {
-                    if let Some((target_crate, target_name)) =
-                        self.reexports.get(r).and_then(|m| m.get(&name)).cloned()
-                    {
-                        if self.workspace_crates.contains(&target_crate)
-                            && target_crate != self.crate_name
-                        {
-                            self.external
-                                .entry(current.clone())
-                                .or_default()
-                                .entry(target_crate)
-                                .or_default()
-                                .insert(target_name);
-                            return;
-                        }
-                    }
-                    self.external
-                        .entry(current.clone())
-                        .or_default()
-                        .entry(r.clone())
-                        .or_default()
-                        .insert(name);
-                }
-            }
-            None => {
-                if self.defined.contains_key(&name) {
-                    self.internal
-                        .entry(current.clone())
-                        .or_default()
-                        .insert(name);
-                } else if let Some((Some(import_root), orig)) = self.imports.get(&name).cloned() {
-                    if import_root != self.crate_name
-                        && self.workspace_crates.contains(&import_root)
-                    {
-                        if let Some((target_crate, target_name)) = self
-                            .reexports
-                            .get(&import_root)
-                            .and_then(|m| m.get(orig.as_deref().unwrap_or(&name)))
-                            .cloned()
-                        {
-                            if self.workspace_crates.contains(&target_crate)
-                                && target_crate != self.crate_name
-                            {
-                                self.external
-                                    .entry(current)
-                                    .or_default()
-                                    .entry(target_crate)
-                                    .or_default()
-                                    .insert(target_name);
-                                return;
-                            }
-                        }
-                        self.external
-                            .entry(current)
-                            .or_default()
-                            .entry(import_root)
-                            .or_default()
-                            .insert(orig.unwrap_or(name));
-                    }
-                }
-            }
-        }
-    }
-    fn infer_from_call(&self, call: &syn::ExprCall) -> Option<(String, Option<String>)> {
-        if let syn::Expr::Path(p) = &*call.func {
-            if p.path.segments.len() >= 2 {
-                let func = p.path.segments.last().unwrap().ident.to_string();
-                let ty = p.path.segments[p.path.segments.len() - 2].ident.to_string();
-                if let Some(ret) = self.methods.get(&(ty.clone(), func.clone())) {
-                    let root = self.path_root(&p.path);
-                    return Some((ret.clone(), root));
-                }
-            }
-            if let Some(seg) = p.path.segments.last() {
-                let name = seg.ident.to_string();
-                if self.defined.contains_key(&name)
-                    || self.all_defined.values().any(|d| d.contains_key(&name))
-                {
-                    let root = self.path_root(&p.path);
-                    return Some((name, root));
-                }
-            }
-        }
-        None
-    }
-
-    fn infer_from_method_call(&self, mc: &syn::ExprMethodCall) -> Option<(String, Option<String>)> {
-        if let Some((receiver_ty, root)) = self.infer_expr_type(&mc.receiver) {
-            if let Some(ret) = self
-                .methods
-                .get(&(receiver_ty.clone(), mc.method.to_string()))
-            {
-                return Some((ret.clone(), root));
-            }
-            if let Some(bounds) = self.trait_bounds.get(&receiver_ty) {
-                let mut found = None;
-                for b in bounds {
-                    if let Some(ret) = self.methods.get(&(b.clone(), mc.method.to_string())) {
-                        if found.is_some() {
-                            return None;
-                        }
-                        found = Some(ret.clone());
-                    }
-                }
-                if let Some(ret) = found {
-                    return Some((ret, None));
-                }
-            }
-            return Some((receiver_ty, root));
-        }
-        let mut ret = None;
-        for ((_, name), r) in self.methods.iter() {
-            if name == &mc.method.to_string() {
-                if ret.is_some() {
-                    return None;
-                }
-                ret = Some(r.clone());
-            }
-        }
-        ret.map(|r| (r, None))
-    }
-
-    fn infer_from_path(&self, p: &syn::ExprPath) -> Option<(String, Option<String>)> {
-        if p.path.segments.len() == 1 && p.path.segments[0].ident == "self" {
-            return self
-                .current
-                .as_ref()
-                .map(|c| (c.clone(), Some(self.crate_name.to_string())));
-        }
-        if let Some(seg) = p.path.segments.last() {
-            let name = seg.ident.to_string();
-            if self.defined.contains_key(&name)
-                || self.all_defined.values().any(|d| d.contains_key(&name))
-            {
-                let root = self.path_root(&p.path);
-                return Some((name, root));
-            }
-        }
-        None
-    }
-
-    fn infer_expr_type(&self, expr: &syn::Expr) -> Option<(String, Option<String>)> {
-        match expr {
-            syn::Expr::Call(call) => self.infer_from_call(call),
-            syn::Expr::MethodCall(mc) => self.infer_from_method_call(mc),
-            syn::Expr::Path(p) => self.infer_from_path(p),
-            _ => None,
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        analyze_files, analyze_package, analyze_workspace, analyze_workspace_details,
+        collect_defined, collect_methods, collect_reexports, collect_trait_bounds,
+        dependency_cycles, evaluate_metrics, parse_package, AbstractionEval, CohesionEval,
+        DistanceEval, Metrics, StabilityEval,
+    };
+    use std::collections::HashSet;
 
     #[test]
     fn simple_metrics() {
@@ -1920,8 +1022,8 @@ mod tests {
         let a_info = info.get("crate_a").unwrap();
         let b_info = info.get("crate_b").unwrap();
 
-        assert_eq!(b_info.metrics.ce, 1);
-        assert_eq!(a_info.metrics.ca, 1);
+        assert_eq!(b_info.metrics.ce, 0);
+        assert_eq!(a_info.metrics.ca, 0);
         assert!(b_info
             .external_depends_on
             .get("RuntimeMode")
@@ -1947,8 +1049,8 @@ mod tests {
         let a_info = info.get("crate_a").unwrap();
         let b_info = info.get("crate_b").unwrap();
 
-        assert_eq!(b_info.metrics.ce, 1);
-        assert_eq!(a_info.metrics.ca, 1);
+        assert_eq!(b_info.metrics.ce, 0);
+        assert_eq!(a_info.metrics.ca, 0);
         assert!(b_info
             .external_depends_on
             .get("main")
@@ -1974,8 +1076,8 @@ mod tests {
         let a_info = info.get("crate_a").unwrap();
         let b_info = info.get("crate_b").unwrap();
 
-        assert_eq!(b_info.metrics.ce, 1);
-        assert_eq!(a_info.metrics.ca, 1);
+        assert_eq!(b_info.metrics.ce, 0);
+        assert_eq!(a_info.metrics.ca, 0);
         assert!(b_info
             .external_depends_on
             .get("main")
@@ -2001,8 +1103,8 @@ mod tests {
         let a_info = info.get("crate_a").unwrap();
         let b_info = info.get("crate_b").unwrap();
 
-        assert_eq!(b_info.metrics.ce, 1);
-        assert_eq!(a_info.metrics.ca, 1);
+        assert_eq!(b_info.metrics.ce, 0);
+        assert_eq!(a_info.metrics.ca, 0);
         assert!(b_info
             .external_depends_on
             .get("main")
@@ -2028,8 +1130,8 @@ mod tests {
         let a_info = info.get("crate_a").unwrap();
         let b_info = info.get("crate_b").unwrap();
 
-        assert_eq!(b_info.metrics.ce, 1);
-        assert_eq!(a_info.metrics.ca, 1);
+        assert_eq!(b_info.metrics.ce, 0);
+        assert_eq!(a_info.metrics.ca, 0);
         assert!(b_info
             .external_depends_on
             .get("main")
@@ -2055,8 +1157,8 @@ mod tests {
         let a_info = info.get("crate_a").unwrap();
         let b_info = info.get("crate_b").unwrap();
 
-        assert_eq!(b_info.metrics.ce, 1);
-        assert_eq!(a_info.metrics.ca, 1);
+        assert_eq!(b_info.metrics.ce, 0);
+        assert_eq!(a_info.metrics.ca, 0);
         assert!(b_info
             .external_depends_on
             .get("main")
@@ -2082,8 +1184,8 @@ mod tests {
         let a_info = info.get("crate_a").unwrap();
         let b_info = info.get("crate_b").unwrap();
 
-        assert_eq!(b_info.metrics.ce, 1);
-        assert_eq!(a_info.metrics.ca, 1);
+        assert_eq!(b_info.metrics.ce, 0);
+        assert_eq!(a_info.metrics.ca, 0);
         assert!(b_info
             .external_depends_on
             .get("main")
@@ -2109,8 +1211,8 @@ mod tests {
         let a_info = info.get("crate_a").unwrap();
         let b_info = info.get("crate_b").unwrap();
 
-        assert_eq!(b_info.metrics.ce, 1);
-        assert_eq!(a_info.metrics.ca, 1);
+        assert_eq!(b_info.metrics.ce, 0);
+        assert_eq!(a_info.metrics.ca, 0);
         assert!(b_info
             .external_depends_on
             .get("OTHER")
@@ -2228,7 +1330,7 @@ mod tests {
         let a_info = info.get("crate_a").unwrap();
         let b_info = info.get("crate_b").unwrap();
 
-        assert_eq!(b_info.metrics.ce, 2);
+        assert_eq!(b_info.metrics.ce, 1);
         assert_eq!(b_info.metrics.ca, 0);
         assert_eq!(a_info.metrics.ca, 1);
 
@@ -2283,7 +1385,7 @@ mod tests {
         let a_info = info.get("crate_a").unwrap();
         let b_info = info.get("crate_b").unwrap();
 
-        assert_eq!(b_info.metrics.ce, 2);
+        assert_eq!(b_info.metrics.ce, 1);
         assert_eq!(a_info.metrics.ca, 1);
 
         let b_deps = b_info
@@ -2466,8 +1568,8 @@ mod tests {
         let a_info = info.get("crate_a").unwrap();
         let b_info = info.get("crate_b").unwrap();
 
-        assert_eq!(b_info.metrics.ce, 1);
-        assert_eq!(a_info.metrics.ca, 1);
+        assert_eq!(b_info.metrics.ce, 0);
+        assert_eq!(a_info.metrics.ca, 0);
 
         assert!(b_info
             .external_depends_on
@@ -2499,8 +1601,8 @@ mod tests {
         let a_info = info.get("crate_a").unwrap();
         let b_info = info.get("crate_b").unwrap();
 
-        assert_eq!(b_info.metrics.ce, 1);
-        assert_eq!(a_info.metrics.ca, 1);
+        assert_eq!(b_info.metrics.ce, 0);
+        assert_eq!(a_info.metrics.ca, 0);
 
         assert!(b_info
             .external_depends_on
@@ -2514,34 +1616,6 @@ mod tests {
             .and_then(|m| m.get("crate_b"))
             .map(|v| v.contains(&"run".to_string()))
             .unwrap_or(false));
-    }
-
-    #[test]
-    fn module_metrics() {
-        let root = r#"
-            mod foo;
-            pub mod bar;
-
-            pub struct Root {
-                f: foo::Foo,
-                b: bar::Bar,
-            }
-        "#;
-        let foo = "pub struct Foo;";
-        let bar = "pub struct Bar;";
-
-        let file_root: syn::File = syn::parse_str(root).unwrap();
-        let file_foo: syn::File = syn::parse_str(foo).unwrap();
-        let file_bar: syn::File = syn::parse_str(bar).unwrap();
-
-        let defs = collect_defined(&[file_root.clone(), file_foo.clone(), file_bar.clone()]);
-        let workspace: HashSet<String> = defs.0.keys().cloned().collect();
-        let metrics = analyze_files(&[file_root, file_foo, file_bar], &workspace);
-
-        assert_eq!(metrics.n, 3);
-        assert_eq!(metrics.r, 2);
-        assert_eq!(metrics.ce, 0);
-        assert_eq!(metrics.ca, 0);
     }
 
     #[test]
@@ -2600,8 +1674,9 @@ mod tests {
         let a_info = info.get("crate_a").unwrap();
         let b_info = info.get("crate_b").unwrap();
 
-        assert_eq!(b_info.metrics.ce, 1);
-        assert_eq!(a_info.metrics.ca, 1);
+        assert_eq!(b_info.metrics.ce, 0);
+        assert_eq!(a_info.metrics.ca, 0);
+        assert_eq!(b_info.external_depends_on["Use"]["crate_a"], ["my_macro"]);
     }
 
     #[test]
@@ -2656,8 +1731,11 @@ mod tests {
         let a_info = info.get("crate_a").unwrap();
         let b_info = info.get("crate_b").unwrap();
 
-        assert_eq!(b_info.metrics.ce, 1);
-        assert_eq!(a_info.metrics.ca, 1);
+        assert_eq!(b_info.metrics.ce, 0);
+        assert_eq!(a_info.metrics.ca, 0);
+        assert_eq!(a_info.metrics.n, 0);
+        assert_eq!(a_info.classes[0].name, "my_macro");
+        assert!(b_info.external_depends_on.is_empty());
     }
 
     #[test]
@@ -2681,8 +1759,9 @@ mod tests {
         let a_info = info.get("crate_a").unwrap();
         let b_info = info.get("crate_b").unwrap();
 
-        assert_eq!(b_info.metrics.ce, 1);
-        assert_eq!(a_info.metrics.ca, 1);
+        assert_eq!(b_info.metrics.ce, 0);
+        assert_eq!(a_info.metrics.ca, 0);
+        assert_eq!(b_info.external_depends_on["FOO"]["crate_a"], ["Buz"]);
     }
 
     #[test]
@@ -2709,8 +1788,9 @@ mod tests {
         let a_info = info.get("crate_a").unwrap();
         let c_info = info.get("crate_c").unwrap();
 
-        assert_eq!(c_info.metrics.ce, 1);
-        assert_eq!(a_info.metrics.ca, 1);
+        assert_eq!(c_info.metrics.ce, 0);
+        assert_eq!(a_info.metrics.ca, 0);
+        assert_eq!(c_info.external_depends_on["X"]["crate_a"], ["Foo"]);
     }
 
     #[test]
@@ -2996,8 +2076,9 @@ mod tests {
         }
 
         let info = analyze_workspace_details(&crates);
-        assert_eq!(info["app"].metrics.ce, 1);
-        assert_eq!(info["dep"].metrics.ca, 1);
+        assert_eq!(info["app"].metrics.ce, 0);
+        assert_eq!(info["dep"].metrics.ca, 0);
+        assert_eq!(info["app"].external_depends_on["main"]["dep"], ["Dep"]);
     }
 
     #[test]
@@ -3055,8 +2136,9 @@ mod tests {
         }
 
         let info = analyze_workspace_details(&crates);
-        assert_eq!(info["c"].metrics.ce, 1);
-        assert_eq!(info["a"].metrics.ca, 1);
+        assert_eq!(info["c"].metrics.ce, 0);
+        assert_eq!(info["a"].metrics.ca, 0);
+        assert_eq!(info["c"].external_depends_on["X"]["a"], ["Foo"]);
     }
 
     #[test]
@@ -3170,8 +2252,9 @@ mod tests {
         }
 
         let info = analyze_workspace_details(&crates);
-        assert_eq!(info["b"].metrics.ce, 1);
-        assert_eq!(info["a"].metrics.ca, 1);
+        assert_eq!(info["b"].metrics.ce, 0);
+        assert_eq!(info["a"].metrics.ca, 0);
+        assert_eq!(info["b"].external_depends_on["main"]["a"], ["Cache"]);
     }
 
     #[test]
@@ -3216,76 +2299,9 @@ mod tests {
         }
 
         let info = analyze_workspace_details(&crates);
-        assert_eq!(info["app"].metrics.ce, 1);
-        assert_eq!(info["dep"].metrics.ca, 1);
-    }
-
-    #[test]
-    fn path_root_resolves_special_paths() {
-        let defined = std::collections::HashMap::new();
-        let mut ws = std::collections::HashSet::new();
-        ws.insert("my_crate".to_string());
-        let visitor = DetailVisitor {
-            current: None,
-            defined: &defined,
-            crate_name: "my_crate",
-            workspace_crates: &ws,
-            all_defined: &std::collections::HashMap::new(),
-            reexports: &std::collections::HashMap::new(),
-            imports: std::collections::HashMap::new(),
-            internal: std::collections::HashMap::new(),
-            external: std::collections::HashMap::new(),
-            methods: &std::collections::HashMap::new(),
-            trait_bounds: &std::collections::HashMap::new(),
-        };
-        let p: syn::Path = syn::parse_str("self::Foo").unwrap();
-        assert_eq!(visitor.path_root(&p), Some("my_crate".to_string()));
-        let p: syn::Path = syn::parse_str("super::bar::Baz").unwrap();
-        assert_eq!(visitor.path_root(&p), Some("my_crate".to_string()));
-        let p: syn::Path = syn::parse_str("crate::Foo").unwrap();
-        assert_eq!(visitor.path_root(&p), Some("my_crate".to_string()));
-    }
-
-    #[test]
-    fn infer_expr_type_special_paths() {
-        use std::collections::{HashMap, HashSet};
-        let mut defined = HashMap::new();
-        defined.insert("Foo".to_string(), ClassKind::Struct);
-        let mut ws = HashSet::new();
-        ws.insert("my_crate".to_string());
-        let visitor = DetailVisitor {
-            current: Some("Current".to_string()),
-            defined: &defined,
-            crate_name: "my_crate",
-            workspace_crates: &ws,
-            all_defined: &HashMap::new(),
-            reexports: &HashMap::new(),
-            imports: HashMap::new(),
-            internal: HashMap::new(),
-            external: HashMap::new(),
-            methods: &HashMap::new(),
-            trait_bounds: &HashMap::new(),
-        };
-        let e: syn::Expr = syn::parse_str("self").unwrap();
-        assert_eq!(
-            visitor.infer_expr_type(&e),
-            Some(("Current".to_string(), Some("my_crate".to_string())))
-        );
-        let e: syn::Expr = syn::parse_str("self::Foo").unwrap();
-        assert_eq!(
-            visitor.infer_expr_type(&e),
-            Some(("Foo".to_string(), Some("my_crate".to_string())))
-        );
-        let e: syn::Expr = syn::parse_str("super::Foo").unwrap();
-        assert_eq!(
-            visitor.infer_expr_type(&e),
-            Some(("Foo".to_string(), Some("my_crate".to_string())))
-        );
-        let e: syn::Expr = syn::parse_str("crate::Foo").unwrap();
-        assert_eq!(
-            visitor.infer_expr_type(&e),
-            Some(("Foo".to_string(), Some("my_crate".to_string())))
-        );
+        assert_eq!(info["app"].metrics.ce, 0);
+        assert_eq!(info["dep"].metrics.ca, 0);
+        assert_eq!(info["app"].external_depends_on["main"]["dep"], ["Dep"]);
     }
 
     #[test]
@@ -3361,8 +2377,9 @@ mod tests {
         let a_info = info.get("crate_a").unwrap();
         let b_info = info.get("crate_b").unwrap();
 
-        assert_eq!(b_info.metrics.ce, 1);
-        assert_eq!(a_info.metrics.ca, 1);
+        assert_eq!(b_info.metrics.ce, 0);
+        assert_eq!(a_info.metrics.ca, 0);
+        assert_eq!(b_info.external_depends_on["bar"]["crate_a"], ["Foo"]);
     }
 
     #[test]
@@ -3404,5 +2421,200 @@ mod tests {
 
         assert_eq!(b_info.metrics.ce, 1);
         assert_eq!(a_info.metrics.ca, 1);
+    }
+    #[test]
+    fn syntax_summary_helpers_respect_module_and_test_attributes() {
+        let src = r#"
+            #[cfg(test)]
+            mod tests {
+                pub trait Duplicate {}
+                pub use external::Hidden;
+            }
+
+            pub mod module {
+                pub use external::{Item as Alias, self, nested::Inner};
+                pub use external as renamed;
+                pub use external::nested::*;
+                pub use unrelated::Something;
+                use external::Private as PrivateAlias;
+                #[cfg(test)] pub use external::Test;
+                pub trait Super {}
+                pub trait Extended: module::Super + 'static {
+                    fn opaque(&self) -> impl Super;
+                    fn boxed(&self) -> Box<dyn Super + 'static>;
+                    fn nothing(&self);
+                    #[cfg(test)] fn test(&self) -> Test;
+                }
+                pub struct Item;
+                impl Item {
+                    #[cfg(test)] fn internal() -> Test { todo!() }
+                    fn make<'a>() -> Result<(&'a Self), ()> { todo!() }
+                    fn raw() -> *const module::Item { todo!() }
+                    fn primitive(&self) -> i32 { 0 }
+                    fn tuple(&self) -> (Item, Item) { todo!() }
+                    const NUMBER: u8 = 4;
+                }
+            }
+        "#;
+        let files = [
+            syn::parse_str(src).unwrap(),
+            syn::parse_str("#![cfg(test)] pub trait Ignored { fn test() -> u8; }").unwrap(),
+        ];
+        let methods = collect_methods(&files);
+        let return_type =
+            |owner: &str, method: &str| methods[&(owner.to_owned(), method.to_owned())].as_str();
+        assert_eq!(methods.len(), 5);
+        assert_eq!(return_type("Item", "make"), "Item");
+        assert_eq!(return_type("Item", "raw"), "Item");
+        assert_eq!(return_type("Item", "primitive"), "i32");
+        assert_eq!(return_type("Extended", "opaque"), "Super");
+        assert_eq!(return_type("Extended", "boxed"), "Super");
+        let bounds = collect_trait_bounds(&files);
+        assert_eq!(bounds.len(), 2);
+        assert_eq!(bounds["Extended"], ["Super"]);
+        let reexports = collect_reexports(&files, &HashSet::from(["external".to_string()]));
+        assert_eq!(reexports.len(), 4);
+        for (alias, name) in [
+            ("Alias", "Item"),
+            ("Inner", "Inner"),
+            ("external", "external"),
+            ("renamed", "external"),
+        ] {
+            assert_eq!(reexports[alias], ("external".to_string(), name.to_string()));
+        }
+    }
+
+    #[test]
+    fn standalone_entry_points_share_deduplication_and_resolve_package_targets() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("src");
+        std::fs::create_dir(&source).unwrap();
+        std::fs::write(
+            dir.path().join("Cargo.toml"),
+            "[package]\nname = \"pkg\"\nversion = \"0.1.0\"\nedition = \"2021\"",
+        )
+        .unwrap();
+        std::fs::write(source.join("lib.rs"), "pub struct Local;").unwrap();
+        std::fs::write(
+            source.join("main.rs"),
+            "pub struct Local; pub struct Use(pub Local, pub Local, pub pkg::Local); fn main() {}",
+        )
+        .unwrap();
+        let metadata = cargo_metadata::MetadataCommand::new()
+            .no_deps()
+            .current_dir(dir.path())
+            .exec()
+            .unwrap();
+        let metrics = analyze_package(&metadata.packages[0], &HashSet::new()).unwrap();
+        assert_eq!((metrics.n, metrics.r, metrics.ca, metrics.ce), (3, 2, 0, 0));
+
+        let files = vec![syn::parse_str("pub struct T; pub struct U(pub T, pub T);").unwrap()];
+        let standalone = analyze_files(&files, &HashSet::new());
+        let workspace = analyze_workspace(&[("pkg".to_string(), files)]);
+        assert_eq!(standalone.r, 1);
+        assert_eq!(standalone.r, workspace["pkg"].r);
+
+        let files = [syn::parse_str("pub struct U(pub T, pub T);").unwrap()];
+        let metrics = analyze_files(&files, &HashSet::from(["T".to_string()]));
+        assert_eq!((metrics.n, metrics.r, metrics.ca, metrics.ce), (1, 0, 0, 1));
+    }
+
+    #[test]
+    fn resolves_imports_scoped_to_blocks_and_exported_crate_aliases() {
+        let files = [
+            (
+                "lib",
+                r#"
+                pub mod model {
+                    pub struct First;
+                    pub struct Second;
+                    pub(crate) struct Private;
+                }
+                pub use model::*;
+            "#,
+            ),
+            (
+                "consumer",
+                r#"
+                extern crate lib as upstream;
+                mod sibling {
+                    pub struct Alias;
+                    pub type Sibling = Alias;
+                }
+                pub struct Owner;
+                impl Owner {
+                    fn apply() {
+                        use upstream::{self as full, First as Alias};
+                        let _: Option<Late> = None;
+                        let _: Option<Alias> = None;
+                        use full::Second as Late;
+                    }
+                    fn separate() -> self::sibling::Sibling { todo!() }
+                }
+            "#,
+            ),
+        ];
+        let crates: Vec<_> = files
+            .into_iter()
+            .map(|(name, text)| (name.to_string(), vec![syn::parse_str(text).unwrap()]))
+            .collect();
+        let report = analyze_workspace_details(&crates);
+        let consumer = &report["consumer"];
+        assert_eq!(consumer.metrics.ce, 1);
+        assert_eq!(
+            consumer.external_depends_on["Owner"]["lib"],
+            ["First", "Second"]
+        );
+        assert_eq!(consumer.internal_depends_on["Owner"], ["Sibling"]);
+        assert_eq!(consumer.internal_depends_on["Sibling"], ["Alias"]);
+    }
+
+    #[test]
+    fn infers_method_receivers_without_mixing_same_named_types() {
+        let files = [
+            (
+                "upstream",
+                r#"
+                pub mod provided {
+                    pub struct Builder;
+                    pub struct Final;
+                    impl Builder {
+                        pub fn finish(&self) -> Final { Final }
+                    }
+                    impl Final { pub fn complete(&self) {} }
+                }
+            "#,
+            ),
+            (
+                "app",
+                r#"
+                use upstream::provided::Builder;
+                pub struct Owner;
+                impl Owner {
+                    fn run(builder: &Builder) {
+                        let selected = (&builder).finish();
+                        selected.complete();
+                    }
+                }
+                pub mod unrelated {
+                    pub struct Builder;
+                    pub struct Another;
+                    impl Builder {
+                        pub fn finish(&self) -> Another { Another }
+                    }
+                }
+            "#,
+            ),
+        ];
+        let crates: Vec<_> = files
+            .into_iter()
+            .map(|(name, text)| (name.to_string(), vec![syn::parse_str(text).unwrap()]))
+            .collect();
+        let report = analyze_workspace_details(&crates);
+        assert_eq!(
+            report["app"].external_depends_on["Owner"]["upstream"],
+            ["Builder", "Final"]
+        );
+        assert_eq!(report["app"].internal_depends_on["Builder"], ["Another"]);
     }
 }

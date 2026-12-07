@@ -13,9 +13,10 @@ The command prints a single object with three sections:
 ```
 
 The `crates` array contains an entry for each analyzed crate. Each entry always
-includes the crate name, its computed metrics and the evaluation labels. When
-the `-a` flag is used a `details` object is also present containing class and
-dependency information. The `warnings` object aggregates workspace wide
+includes the package name in the `crate_name` field, its computed metrics and the
+evaluation labels. Packages that share a name are qualified with the version
+and, when needed, a source number. The `-a` flag adds a `details` object with
+class and dependency information. The `warnings` object aggregates workspace wide
 notices such as detected dependency cycles.
 
 The `meta` object records the version of `cargo-anatomy`, the build target and
@@ -28,8 +29,8 @@ the configuration values used for the run.
 | `n`     | Number of classes (`struct`, `enum`, `trait` and `type` definitions). |
 | `r`     | Number of internal class relationships. Each unique reference from one class to another within the same crate counts once. |
 | `h`     | Relational cohesion, calculated as `(R + 1) / N`. |
-| `ca`    | Afferent coupling: external classes that depend on this crate. |
-| `ce`    | Efferent coupling: classes in this crate depending on other workspace crates. |
+| `ca`    | Afferent coupling: distinct classes in other analyzed packages that depend on a class in this package. |
+| `ce`    | Efferent coupling: distinct classes in this package that depend on a class in another analyzed package. |
 | `a`     | Abstraction ratio: `abstract_classes / N`. |
 | `i`     | Instability: `Ce / (Ce + Ca)`. |
 | `d`     | Distance from the main sequence: `|A + I - 1| / sqrt(2)`. |
@@ -52,15 +53,20 @@ When running with `-a` a `details` object is emitted containing:
 
 - `kind` – either `Workspace` or `External`.
 - `classes` – list of class information objects.
-- `internal_depends_on` – mapping of type name to the list of types it depends on within the same crate.
-- `internal_depended_by` – mapping of type name to the list of types that depend on it within the same crate.
-- `external_depends_on` – mapping of type name to other crates and the types from those crates it depends on.
-- `external_depended_by` – mapping of type name to crates and the types that depend on it from those crates.
+- `internal_depends_on` – each source symbol and the symbols it depends on within its package.
+- `internal_depended_by` – each target symbol and the symbols in its package that depend on it.
+- `external_depends_on` – each source symbol and its dependencies grouped by destination crate.
+- `external_depended_by` – each target symbol and its dependents grouped by source crate.
 
-Each class object contains:
+Each class object has a `name` and a `kind`. Names are qualified by module or
+target when needed to distinguish definitions. The `kind` is `Struct`, `Enum`,
+`Trait`, `TypeAlias` or `Macro`. The detail maps may also include functions,
+constants and statics. Relationships between the four class kinds listed under
+`n` are used to calculate `r`, `ca` and `ce`.
 
-- `name` – the identifier of the class.
-- `kind` – one of `Struct`, `Enum`, `Trait`, `TypeAlias` or `Macro`.
+A dependency map identifies each package by the Rust crate name of its primary
+target. If multiple packages have the same crate name, the map key adds `@<package>`, with the
+package version and source number where required to distinguish packages.
 
 ## Example
 

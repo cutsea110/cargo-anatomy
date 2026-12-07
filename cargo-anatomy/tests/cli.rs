@@ -1,4 +1,5 @@
 use assert_cmd::cargo::cargo_bin_cmd;
+use std::io::Write;
 use std::path::Path;
 
 fn toml_path(path: &Path) -> String {
@@ -11,7 +12,10 @@ fn create_workspace(crates: &[(&str, &str)]) -> tempfile::TempDir {
         std::fs::create_dir_all(dir.path().join(name).join("src")).unwrap();
         std::fs::write(
             dir.path().join(format!("{}/Cargo.toml", name)),
-            format!("[package]\nname = \"{}\"\nversion = \"0.1.0\"\n", name),
+            format!(
+                "[package]\nname = \"{}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+                name
+            ),
         )
         .unwrap();
         std::fs::write(dir.path().join(format!("{}/src/lib.rs", name)), src).unwrap();
@@ -27,6 +31,18 @@ fn create_workspace(crates: &[(&str, &str)]) -> tempfile::TempDir {
     )
     .unwrap();
     dir
+}
+
+fn add_dependency(root: &Path, consumer: &str, dependency: &str) {
+    let mut manifest = std::fs::OpenOptions::new()
+        .append(true)
+        .open(root.join(consumer).join("Cargo.toml"))
+        .unwrap();
+    write!(
+        manifest,
+        "\n[dependencies]\n{dependency} = {{ path = \"../{dependency}\" }}\n"
+    )
+    .unwrap();
 }
 
 #[test]
@@ -445,7 +461,7 @@ fn dot_edge_couples() {
     .unwrap();
     std::fs::write(
         dir.path().join("crate_b/src/lib.rs"),
-        "pub struct X2;\npub struct Y2;\npub struct Z2(pub crate_a::X1);\n",
+        "pub struct X2;\npub struct Y2;\npub struct Z2;\n",
     )
     .unwrap();
     std::fs::write(
@@ -454,6 +470,7 @@ fn dot_edge_couples() {
     )
     .unwrap();
 
+    add_dependency(dir.path(), "crate_a", "crate_b");
     let mut cmd = cargo_bin_cmd!("cargo-anatomy");
     cmd.args(["-a", "-o", "dot"]).current_dir(dir.path());
     let out = cmd.assert().get_output().stdout.clone();
@@ -488,6 +505,7 @@ fn dot_edge_unique_counts() {
     )
     .unwrap();
 
+    add_dependency(dir.path(), "crate_b", "crate_a");
     let mut cmd = cargo_bin_cmd!("cargo-anatomy");
     cmd.args(["-a", "-o", "dot"]).current_dir(dir.path());
     let out = cmd.assert().get_output().stdout.clone();
@@ -518,6 +536,7 @@ fn dot_without_a_has_no_edge_labels() {
     )
     .unwrap();
 
+    add_dependency(dir.path(), "a", "b");
     let mut cmd = cargo_bin_cmd!("cargo-anatomy");
     cmd.args(["-o", "dot"]).current_dir(dir.path());
     let out = cmd.assert().get_output().stdout.clone();
@@ -547,7 +566,7 @@ fn mermaid_edge_couples() {
     .unwrap();
     std::fs::write(
         dir.path().join("crate_b/src/lib.rs"),
-        "pub struct X2;\npub struct Y2;\npub struct Z2(pub crate_a::X1);\n",
+        "pub struct X2;\npub struct Y2;\npub struct Z2;\n",
     )
     .unwrap();
     std::fs::write(
@@ -556,6 +575,7 @@ fn mermaid_edge_couples() {
     )
     .unwrap();
 
+    add_dependency(dir.path(), "crate_a", "crate_b");
     let mut cmd = cargo_bin_cmd!("cargo-anatomy");
     cmd.args(["-a", "-o", "mermaid"]).current_dir(dir.path());
     let out = cmd.assert().get_output().stdout.clone();
@@ -590,6 +610,7 @@ fn mermaid_show_types() {
     )
     .unwrap();
 
+    add_dependency(dir.path(), "crate_a", "crate_b");
     let mut cmd = cargo_bin_cmd!("cargo-anatomy");
     cmd.args([
         "-a",
@@ -635,6 +656,7 @@ fn mermaid_show_types_single_crate() {
     )
     .unwrap();
 
+    add_dependency(dir.path(), "crate_a", "crate_b");
     let mut cmd = cargo_bin_cmd!("cargo-anatomy");
     cmd.args([
         "-a",
@@ -702,6 +724,7 @@ fn mermaid_show_types_functions() {
     )
     .unwrap();
 
+    add_dependency(dir.path(), "crate_b", "crate_a");
     let mut cmd = cargo_bin_cmd!("cargo-anatomy");
     cmd.args([
         "-a",
@@ -745,6 +768,7 @@ fn dot_show_types() {
     )
     .unwrap();
 
+    add_dependency(dir.path(), "crate_a", "crate_b");
     let mut cmd = cargo_bin_cmd!("cargo-anatomy");
     cmd.args([
         "-a",
@@ -791,6 +815,7 @@ fn dot_show_types_all_flag() {
     )
     .unwrap();
 
+    add_dependency(dir.path(), "crate_a", "crate_b");
     let mut cmd = cargo_bin_cmd!("cargo-anatomy");
     cmd.args(["-a", "-o", "dot", "--show-types-crates-all", "-x"])
         .current_dir(dir.path());
@@ -829,6 +854,7 @@ fn dot_show_types_all_and_single() {
     )
     .unwrap();
 
+    add_dependency(dir.path(), "crate_a", "crate_b");
     let mut cmd = cargo_bin_cmd!("cargo-anatomy");
     cmd.args([
         "-a",
@@ -873,6 +899,7 @@ fn dot_show_types_single_crate() {
     )
     .unwrap();
 
+    add_dependency(dir.path(), "crate_a", "crate_b");
     let mut cmd = cargo_bin_cmd!("cargo-anatomy");
     cmd.args(["-a", "-o", "dot", "--show-types-crates", "crate_a", "-x"])
         .current_dir(dir.path());
@@ -912,6 +939,7 @@ fn json_show_types() {
     )
     .unwrap();
 
+    add_dependency(dir.path(), "crate_a", "crate_b");
     let mut cmd = cargo_bin_cmd!("cargo-anatomy");
     cmd.args(["-a", "--show-types-crates", "crate_a,crate_b", "-x"])
         .current_dir(dir.path());
@@ -956,6 +984,7 @@ fn json_show_types_single_crate() {
     )
     .unwrap();
 
+    add_dependency(dir.path(), "crate_a", "crate_b");
     let mut cmd = cargo_bin_cmd!("cargo-anatomy");
     cmd.args(["-a", "--show-types-crates", "crate_a", "-x"])
         .current_dir(dir.path());
@@ -996,6 +1025,7 @@ fn mermaid_without_a_has_no_edge_labels() {
     )
     .unwrap();
 
+    add_dependency(dir.path(), "a", "b");
     let mut cmd = cargo_bin_cmd!("cargo-anatomy");
     cmd.args(["-o", "mermaid"]).current_dir(dir.path());
     let out = cmd.assert().get_output().stdout.clone();
@@ -1193,7 +1223,7 @@ fn external_scope_dep_matches_dependency_alias() {
     .unwrap();
 
     let mut cmd = cargo_bin_cmd!("cargo-anatomy");
-    cmd.args(["-x", "--external-scope", "dep:dep_alias"])
+    cmd.args(["-a", "-x", "--external-scope", "dep:dep_alias"])
         .current_dir(ws.path());
     let out = cmd.assert().get_output().stdout.clone();
     let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
@@ -1205,6 +1235,13 @@ fn external_scope_dep_matches_dependency_alias() {
         .collect();
     assert!(names.contains("app"));
     assert!(names.contains("actual-dep"));
+    let app = find_package(&v, "app");
+    assert_eq!(app["metrics"]["ce"], 1);
+    assert_eq!(
+        app["details"]["external_depends_on"]["App"]["actual_dep"],
+        serde_json::json!(["Dep"])
+    );
+    assert_eq!(find_package(&v, "actual-dep")["metrics"]["ca"], 1);
 }
 
 #[test]
@@ -1337,6 +1374,7 @@ fn no_crate_root_in_outputs() {
         ("b", "pub struct Foo;\n"),
     ]);
 
+    add_dependency(dir.path(), "a", "b");
     let mut cmd = cargo_bin_cmd!("cargo-anatomy");
     cmd.args(["-a", "-o", "json", "--show-types-crates", "a,b", "-x"])
         .current_dir(dir.path());
@@ -1424,4 +1462,573 @@ fn fails_on_d_prime_ge() {
     let mut cmd = cargo_bin_cmd!("cargo-anatomy");
     cmd.args(["--d-prime-ge", "0.9"]).current_dir(dir.path());
     cmd.assert().failure();
+}
+
+fn find_package<'a>(report: &'a serde_json::Value, name: &str) -> &'a serde_json::Value {
+    report["crates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|pkg| pkg["crate_name"] == name)
+        .unwrap_or_else(|| panic!("package {name} missing from {report}"))
+}
+
+fn assert_contains(bytes: &[u8], expected: &str) {
+    let text = String::from_utf8_lossy(bytes);
+    assert!(text.contains(expected), "missing {expected:?} in {text}");
+}
+
+fn json_report(root: &Path, args: &[&str]) -> serde_json::Value {
+    let output = cargo_bin_cmd!("cargo-anatomy")
+        .arg("-a")
+        .args(args)
+        .current_dir(root)
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    serde_json::from_slice(&output).unwrap()
+}
+
+#[test]
+fn keeps_module_definitions_and_imports_separate() {
+    let dir = create_workspace(&[
+        ("dep", "pub struct Thing;"),
+        (
+            "app",
+            r#"
+            pub mod left {
+                pub struct UsesImported(pub Imported);
+                use dep::Thing as Imported;
+                pub trait Item {}
+            }
+            pub mod right {
+                pub trait Item {}
+                pub struct Imported;
+                pub struct UsesLocal(pub Imported);
+                pub mod child {
+                    pub struct UsesParent(pub super::Imported);
+                }
+            }
+        "#,
+        ),
+    ]);
+    add_dependency(dir.path(), "app", "dep");
+
+    let report = json_report(dir.path(), &[]);
+    let app = find_package(&report, "app");
+    assert_eq!(app["metrics"]["n"], 6);
+    assert_eq!(app["metrics"]["a"], 2.0 / 6.0);
+    assert_eq!(app["metrics"]["r"], 2);
+    assert_eq!(app["metrics"]["ce"], 1);
+    let details = &app["details"];
+    let names: Vec<_> = details["classes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["name"].as_str().unwrap())
+        .collect();
+    assert!(names.contains(&"left::Item"));
+    assert!(names.contains(&"right::Item"));
+    assert_eq!(
+        details["external_depends_on"]["UsesImported"]["dep"],
+        serde_json::json!(["Thing"])
+    );
+    assert_eq!(
+        details["internal_depends_on"]["UsesLocal"],
+        serde_json::json!(["Imported"])
+    );
+    assert_eq!(
+        details["internal_depends_on"]["UsesParent"],
+        serde_json::json!(["Imported"])
+    );
+    assert_eq!(find_package(&report, "dep")["metrics"]["ca"], 1);
+
+    let diagram = cargo_bin_cmd!("cargo-anatomy")
+        .args(["-a", "-o", "mermaid", "--show-types-crates", "app"])
+        .current_dir(dir.path())
+        .assert()
+        .success();
+    assert_contains(
+        &diagram.get_output().stdout,
+        "app_left__Item[\"left::Item\"]",
+    );
+    assert_contains(
+        &diagram.get_output().stdout,
+        "app_right__Item[\"right::Item\"]",
+    );
+}
+
+#[test]
+fn resolves_same_library_name_using_each_packages_dependency_aliases() {
+    let dir = create_workspace(&[
+        ("first", "pub struct Mark;"),
+        ("second", "pub struct Mark;"),
+        ("first_user", "pub struct App(pub source::Mark);"),
+        ("second_user", "pub struct App(pub source::Mark);"),
+        ("unrelated", "pub struct Other;"),
+    ]);
+    for name in ["first", "second"] {
+        let mut manifest = std::fs::OpenOptions::new()
+            .append(true)
+            .open(dir.path().join(name).join("Cargo.toml"))
+            .unwrap();
+        write!(manifest, "\n[lib]\nname = \"shared\"\n").unwrap();
+        let mut manifest = std::fs::OpenOptions::new()
+            .append(true)
+            .open(dir.path().join(format!("{name}_user/Cargo.toml")))
+            .unwrap();
+        write!(
+            manifest,
+            "\n[dependencies]\nsource = {{ package = \"{name}\", path = \"../{name}\" }}\n"
+        )
+        .unwrap();
+    }
+
+    for args in [&[][..], &["-x"][..]] {
+        let report = json_report(dir.path(), args);
+        assert_eq!(report["crates"].as_array().unwrap().len(), 5);
+        for name in ["first", "second"] {
+            let consumer = find_package(&report, &format!("{name}_user"));
+            assert_eq!(consumer["metrics"]["ce"], 1);
+            let dependencies = consumer["details"]["external_depends_on"]["App"]
+                .as_object()
+                .unwrap();
+            assert_eq!(dependencies.len(), 1);
+            assert_eq!(
+                dependencies[&format!("shared@{name}")],
+                serde_json::json!(["Mark"])
+            );
+            assert_eq!(find_package(&report, name)["metrics"]["ca"], 1);
+        }
+        assert_eq!(find_package(&report, "unrelated")["metrics"]["ce"], 0);
+    }
+}
+
+#[test]
+fn resolves_two_versions_of_one_external_package() {
+    let dir = create_workspace(&[("app", "pub struct App(pub old::Old, pub new::New);")]);
+    let old = create_workspace(&[("versioned", "pub struct Old;")]);
+    let new = create_workspace(&[("versioned", "pub struct New;")]);
+    std::fs::write(
+        new.path().join("versioned/Cargo.toml"),
+        "[package]\nname = \"versioned\"\nversion = \"0.2.0\"\n",
+    )
+    .unwrap();
+    let mut manifest = std::fs::OpenOptions::new()
+        .append(true)
+        .open(dir.path().join("app/Cargo.toml"))
+        .unwrap();
+    write!(
+        manifest,
+        "\n[dependencies]\nold = {{ package = \"versioned\", path = \"{}\" }}\nnew = {{ package = \"versioned\", path = \"{}\" }}\n",
+        toml_path(&old.path().join("versioned")),
+        toml_path(&new.path().join("versioned")),
+    ).unwrap();
+
+    let report = json_report(dir.path(), &["-x"]);
+    let app = find_package(&report, "app");
+    assert_eq!(app["metrics"]["ce"], 1);
+    for (version, symbol) in [("0.1.0", "Old"), ("0.2.0", "New")] {
+        let name = format!("versioned@{version}");
+        assert_eq!(find_package(&report, &name)["metrics"]["ca"], 1);
+        assert_eq!(
+            app["details"]["external_depends_on"]["App"][format!("versioned@{name}")],
+            serde_json::json!([symbol])
+        );
+    }
+}
+
+#[test]
+fn follows_cargo_targets_and_active_module_declarations() {
+    let dir = create_workspace(&[(
+        "app",
+        r#"
+            pub mod models;
+            #[cfg(any(test, feature = "disabled"))] mod missing;
+            #[cfg(not(test))] pub mod tests;
+            #[cfg_attr(feature = "special", path = "extra/explicit.rs")] pub mod custom;
+            #[cfg_attr(feature = "special", cfg(not(feature = "special")))] mod also_missing;
+            #[test] fn unit_test() { struct TestOnly; }
+            pub struct App {
+                #[cfg(test)]
+                fake: models::Unused,
+                #[cfg(not(test))]
+                real: models::Record,
+            }
+        "#,
+    )]);
+    let app = dir.path().join("app");
+    let mut manifest = std::fs::OpenOptions::new()
+        .append(true)
+        .open(app.join("Cargo.toml"))
+        .unwrap();
+    write!(
+        manifest,
+        "\n[features]\ndefault = [\"special\"]\nspecial = []\ndisabled = []\n\
+         \n[[bin]]\nname = \"disabled-bin\"\npath = \"skipped.rs\"\nrequired-features = [\"disabled\"]\n"
+    ).unwrap();
+    for (name, source) in [
+        (
+            "src/models.rs",
+            "pub struct Record; pub struct Unused; pub mod child;",
+        ),
+        (
+            "src/models/child.rs",
+            "pub struct Child(pub super::Record);",
+        ),
+        ("src/tests/mod.rs", "pub struct Production;"),
+        (
+            "src/extra/explicit.rs",
+            "pub struct Explicit; pub mod leaf;",
+        ),
+        ("src/extra/leaf.rs", "pub struct Leaf;"),
+        ("src/bin/helper.rs", "pub trait Counted {} fn main() {}"),
+        ("src/unused.rs", "here is an invalid Rust file"),
+        ("skipped.rs", "here is another invalid Rust file"),
+    ] {
+        let path = app.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, source).unwrap();
+    }
+
+    let report = json_report(dir.path(), &[]);
+    let result = find_package(&report, "app");
+    assert_eq!(result["metrics"]["n"], 8);
+    assert_eq!(result["metrics"]["a"], 0.125);
+    assert_eq!(result["metrics"]["r"], 2);
+    assert_eq!(
+        result["details"]["internal_depends_on"],
+        serde_json::json!({"App": ["Record"], "Child": ["Record"]})
+    );
+    let names: Vec<_> = result["details"]["classes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|class| class["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "App",
+            "Child",
+            "Counted",
+            "Explicit",
+            "Leaf",
+            "Production",
+            "Record",
+            "Unused"
+        ]
+    );
+}
+
+#[test]
+fn reads_a_proc_macro_library_from_its_cargo_target_path() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("Cargo.toml"),
+        "[package]\nname = \"project\"\nversion = \"0.1.0\"\n[lib]\nname = \"custom_lib\"\nproc-macro = true\npath = \"macros.rs\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("macros.rs"),
+        "extern crate proc_macro;\nstruct Private;\n#[proc_macro] pub fn identity(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input }",
+    )
+    .unwrap();
+    let report = json_report(dir.path(), &[]);
+    assert_eq!(
+        find_package(&report, "project")["details"]["classes"][0]["name"],
+        "Private"
+    );
+}
+
+#[test]
+fn coupling_counts_unique_classes_at_the_source_of_class_to_class_edges() {
+    let dir = create_workspace(&[
+        (
+            "app",
+            r#"
+            pub struct First(pub alpha::A, pub alpha::B, pub beta::C);
+            pub struct Second(pub alpha::A);
+            pub struct FunctionCaller;
+            impl FunctionCaller { pub fn call() { alpha::helper(); } }
+            pub fn free() -> alpha::A { alpha::A }
+            pub const VALUE: alpha::B = alpha::B;
+        "#,
+        ),
+        ("alpha", "pub struct A; pub struct B; pub fn helper() {}"),
+        ("beta", "pub struct C;"),
+        ("caller", "pub struct Top(pub app::First);"),
+    ]);
+    for (source, destination) in [("app", "alpha"), ("app", "beta"), ("caller", "app")] {
+        let mut manifest = std::fs::OpenOptions::new()
+            .append(true)
+            .open(dir.path().join(source).join("Cargo.toml"))
+            .unwrap();
+        if destination != "beta" {
+            writeln!(manifest, "\n[dependencies]").unwrap();
+        }
+        writeln!(
+            manifest,
+            "{destination} = {{ path = \"../{destination}\" }}"
+        )
+        .unwrap();
+    }
+    let report = json_report(dir.path(), &[]);
+    let app = find_package(&report, "app");
+    assert_eq!(app["metrics"]["ce"], 2);
+    assert_eq!(app["metrics"]["ca"], 1);
+    assert_eq!(app["metrics"]["i"], 2.0 / 3.0);
+    assert_eq!(find_package(&report, "alpha")["metrics"]["ca"], 2);
+    assert_eq!(find_package(&report, "beta")["metrics"]["ca"], 1);
+    assert_eq!(
+        app["details"]["external_depends_on"]["FunctionCaller"]["alpha"],
+        serde_json::json!(["helper"])
+    );
+    assert_eq!(
+        app["details"]["external_depends_on"]["free"]["alpha"],
+        serde_json::json!(["A"])
+    );
+    assert_eq!(
+        app["details"]["external_depends_on"]["VALUE"]["alpha"],
+        serde_json::json!(["B"])
+    );
+
+    let diagram = cargo_bin_cmd!("cargo-anatomy")
+        .args(["-a", "-o", "dot"])
+        .current_dir(dir.path())
+        .assert()
+        .success();
+    assert_contains(
+        &diagram.get_output().stdout,
+        "\"app\" -> \"alpha\" [taillabel=\"2\"]",
+    );
+    assert_contains(
+        &diagram.get_output().stdout,
+        "\"app\" -> \"beta\" [taillabel=\"1\"]",
+    );
+}
+
+#[test]
+fn rejects_invalid_formats_and_thresholds() {
+    let dir = create_workspace(&[("pkg", "pub struct Type;")]);
+    for (flag, value, message) in [
+        ("-o", "jsno", "unknown output format"),
+        ("--h-lt", "oops", "finite number"),
+        ("--h-le", "NaN", "finite number"),
+        ("--d-prime-gt", "inf", "finite number"),
+        ("--d-prime-ge", "1e9999", "finite number"),
+    ] {
+        let failure = cargo_bin_cmd!("cargo-anatomy")
+            .args([flag, value])
+            .current_dir(dir.path())
+            .assert()
+            .code(2)
+            .stdout("");
+        assert_contains(&failure.get_output().stderr, message);
+    }
+    cargo_bin_cmd!("cargo-anatomy")
+        .args(["--h-lt", "-1"])
+        .current_dir(dir.path())
+        .assert()
+        .success();
+}
+
+#[test]
+fn rejects_missing_or_invalid_configuration() {
+    let dir = create_workspace(&[("pkg", "pub struct Type;")]);
+    let failure = cargo_bin_cmd!("cargo-anatomy")
+        .args(["-c", "missing.toml"])
+        .current_dir(dir.path())
+        .assert()
+        .failure()
+        .stdout("");
+    assert_contains(
+        &failure.get_output().stderr,
+        "failed to read config missing.toml",
+    );
+
+    for (source, message) in [
+        ("[bad", "failed to parse config"),
+        (
+            "[evaluation.cohesion]\nhigh_gt = nan",
+            "evaluation.cohesion.high_gt must be finite",
+        ),
+        ("[evaluation.cohesion]\nhigh_tg = 1.0", "unknown field"),
+    ] {
+        std::fs::write(dir.path().join(".anatomy.toml"), source).unwrap();
+        let failure = cargo_bin_cmd!("cargo-anatomy")
+            .current_dir(dir.path())
+            .assert()
+            .failure()
+            .stdout("");
+        assert_contains(&failure.get_output().stderr, message);
+    }
+}
+
+#[test]
+fn inherits_default_features_through_workspace_path_dependencies() {
+    let dir = create_workspace(&[
+        ("app", "pub struct App(pub optional_dep::Flag);"),
+        (
+            "lib",
+            "pub struct Dep; #[cfg(feature = \"extra\")] mod included; pub use included::Flag;",
+        ),
+    ]);
+    std::fs::write(
+        dir.path().join("app/Cargo.toml"),
+        r#"
+        [package]
+        name = "app"
+        version = "0.1.0"
+        edition = "2021"
+        [features]
+        default = ["activate", "optional_dep?/extra"]
+        activate = ["dep:optional_dep"]
+        [dependencies]
+        optional_dep = { package = "lib", path = "../lib", optional = true }
+        "#,
+    )
+    .unwrap();
+    let lib = dir.path().join("lib");
+    std::fs::write(
+        lib.join("Cargo.toml"),
+        "[package]\nname = \"lib\"\nversion = \"0.1.0\"\n[features]\nextra = []\n",
+    )
+    .unwrap();
+    std::fs::write(lib.join("src/included.rs"), "pub struct Flag;").unwrap();
+    for args in [&[][..], &["-x"][..]] {
+        let report = json_report(dir.path(), args);
+        let app = find_package(&report, "app");
+        assert_eq!(
+            app["details"]["external_depends_on"]["App"]["lib"],
+            serde_json::json!(["Flag"])
+        );
+        assert_eq!(find_package(&report, "lib")["metrics"]["ca"], 1);
+    }
+}
+
+#[test]
+fn distinguishes_a_library_and_binary_with_same_named_types() {
+    let dir = create_workspace(&[("app", "pub struct Shared;")]);
+    std::fs::write(
+        dir.path().join("app/src/main.rs"),
+        "pub struct Shared; pub struct Binary(pub app::Shared, pub Shared); fn main() {}",
+    )
+    .unwrap();
+
+    let report = json_report(dir.path(), &[]);
+    let app = find_package(&report, "app");
+    assert_eq!(app["metrics"]["n"], 3);
+    assert_eq!(app["metrics"]["r"], 2);
+    assert_eq!(app["metrics"]["ce"], 0);
+    let classes: Vec<_> = app["details"]["classes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|class| class["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(classes, ["Binary", "bin:app::Shared", "lib:app::Shared"]);
+    assert_eq!(
+        app["details"]["internal_depends_on"]["Binary"],
+        serde_json::json!(["bin:app::Shared", "lib:app::Shared"])
+    );
+}
+
+#[test]
+fn reports_conflicting_missing_and_invalid_module_files() {
+    for (files, message) in [
+        (&[][..], "module leaf needs"),
+        (
+            &[("leaf.rs", ""), ("leaf/mod.rs", "")][..],
+            "module leaf has both",
+        ),
+        (&[("leaf.rs", "struct")][..], "leaf.rs:"),
+        (
+            &[("leaf.rs", "#[path = \"leaf.rs\"] mod repeated;")][..],
+            "recursive module inclusion",
+        ),
+    ] {
+        let dir = create_workspace(&[("app", "mod leaf;")]);
+        let source = dir.path().join("app/src");
+        for (name, content) in files {
+            let path = source.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, content).unwrap();
+        }
+        let failure = cargo_bin_cmd!("cargo-anatomy")
+            .current_dir(dir.path())
+            .assert()
+            .failure();
+        assert_contains(&failure.get_output().stderr, message);
+    }
+}
+
+#[test]
+fn uses_manifest_dependency_key_to_select_a_custom_named_library() {
+    let external = create_workspace(&[("custom-name", "pub struct External;")]);
+    let external_pkg = external.path().join("custom-name");
+    std::fs::write(
+        external_pkg.join("Cargo.toml"),
+        "[package]\nname = \"custom-name\"\nversion = \"0.1.0\"\n[lib]\nname = \"custom_target\"\n",
+    )
+    .unwrap();
+    let dir = create_workspace(&[("app", "pub struct App(pub custom_target::External);")]);
+    let mut manifest = std::fs::OpenOptions::new()
+        .append(true)
+        .open(dir.path().join("app/Cargo.toml"))
+        .unwrap();
+    write!(
+        manifest,
+        "\n[dependencies]\ncustom-name = {{ path = \"{}\" }}\n",
+        toml_path(&external_pkg)
+    )
+    .unwrap();
+
+    let report = json_report(dir.path(), &["-x", "--external-scope", "dep:custom-name"]);
+    let app = find_package(&report, "app");
+    assert_eq!(
+        app["details"]["external_depends_on"]["App"]["custom_target"],
+        serde_json::json!(["External"])
+    );
+    assert_eq!(find_package(&report, "custom-name")["metrics"]["ca"], 1);
+}
+
+#[test]
+fn prunes_inactive_enum_variant_and_method_references() {
+    let dir = create_workspace(&[(
+        "app",
+        r#"
+        pub struct Ordinary;
+        pub struct Hidden;
+        pub enum Selected {
+            #[cfg(test)] TestOnly(Hidden),
+            #[cfg(not(test))] Shipped(Ordinary),
+        }
+        pub trait Factory {
+            #[cfg(test)]
+            fn test_only(&self) -> Hidden;
+            #[cfg(not(test))]
+            fn shipped(&self) -> Ordinary;
+        }
+        impl Factory for Selected {
+            #[cfg(test)]
+            fn test_only(&self) -> Hidden { Hidden }
+            #[cfg(not(test))]
+            fn shipped(&self) -> Ordinary { Ordinary }
+        }
+        #[cfg(custom_build_condition)]
+        mod custom_build_only;
+    "#,
+    )]);
+    let report = json_report(dir.path(), &[]);
+    let app = find_package(&report, "app");
+    assert_eq!(
+        app["details"]["internal_depends_on"],
+        serde_json::json!({
+            "Factory": ["Ordinary"],
+            "Selected": ["Factory", "Ordinary"]
+        })
+    );
 }

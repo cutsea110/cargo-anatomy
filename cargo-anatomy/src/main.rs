@@ -3,20 +3,86 @@
 //! The binary wraps the analysis routines provided by the library and exposes
 //! them as a `cargo` subcommand. It can inspect an entire workspace and emit
 //! human readable or JSON reports describing structural metrics.
-use cargo_anatomy::{analyze_workspace_details_with_thresholds, parse_package, CrateKind};
+mod diagram;
+
+use cargo_anatomy::{analyze_cargo_packages, crate_target_name, CrateDetail, CrateKind};
 use clap::{Arg, ArgAction, Command};
 use log::info;
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
+#[derive(Clone, Copy)]
+enum OutputFormat {
+    Json,
+    Yaml,
+    Dot,
+    Mermaid,
+}
+
+impl OutputFormat {
+    fn parse(value: &str) -> Result<Self, String> {
+        match value {
+            "json" => Ok(Self::Json),
+            "yaml" => Ok(Self::Yaml),
+            "dot" => Ok(Self::Dot),
+            "mermaid" => Ok(Self::Mermaid),
+            _ => Err(format!(
+                "unknown output format {value:?}, expected json, yaml, dot or mermaid"
+            )),
+        }
+    }
+}
+
+fn finite_threshold(value: &str) -> Result<f64, String> {
+    match value.parse::<f64>() {
+        Ok(number) if number.is_finite() => Ok(number),
+        _ => Err(format!("expected a finite number, got {value:?}")),
+    }
+}
+
+fn read_config(path: &Path) -> Result<cargo_anatomy::Config, Box<dyn std::error::Error>> {
+    let source = std::fs::read_to_string(path)
+        .map_err(|error| format!("failed to read config {}: {error}", path.display()))?;
+    let config = toml::from_str::<cargo_anatomy::Config>(&source)
+        .map_err(|error| format!("failed to parse config {}: {error}", path.display()))?;
+    let evaluation = &config.evaluation;
+    for (setting, value) in [
+        (
+            "abstraction.abstract_min",
+            evaluation.abstraction.abstract_min,
+        ),
+        (
+            "abstraction.concrete_max",
+            evaluation.abstraction.concrete_max,
+        ),
+        ("cohesion.high_gt", evaluation.cohesion.high_gt),
+        (
+            "instability.unstable_min",
+            evaluation.instability.unstable_min,
+        ),
+        ("instability.stable_max", evaluation.instability.stable_max),
+        ("distance.good_max", evaluation.distance.good_max),
+        ("distance.bad_min", evaluation.distance.bad_min),
+    ] {
+        if !value.is_finite() {
+            return Err(format!(
+                "invalid config {}: evaluation.{setting} must be finite",
+                path.display()
+            )
+            .into());
+        }
+    }
+    Ok(config)
+}
+
 const METRICS_HELP: &[&str] = &[
     "Metrics:",
     "  N  - number of classes",
     "  R  - number of internal class relationships",
     "  H  - relational cohesion: (R + 1)/N",
-    "  Ca - afferent coupling: external classes that depend on this crate",
-    "  Ce - efferent coupling: classes in this crate depending on other workspace crates",
+    "  Ca - afferent coupling: external classes depending on classes in this package",
+    "  Ce - efferent coupling: classes in this package depending on external classes",
     "  A  - abstraction: traits / N",
     "  I  - instability: Ce / (Ce + Ca)",
     "  D  - distance from main sequence: |A + I - 1| / sqrt(2)",
@@ -69,34 +135,24 @@ const CONFIG_TEMPLATE: &str = "# Configuration for cargo-anatomy\n\n\
 ///
 /// If the file already exists it will not be overwritten.
 fn init_config<P: AsRef<Path>>(path: P) -> Result<(), Box<dyn std::error::Error>> {
+    use std::io::Write;
+
     let p = path.as_ref();
-    if p.exists() {
-        eprintln!("{} already exists", p.display());
-        return Ok(());
-    }
-    std::fs::write(p, CONFIG_TEMPLATE)?;
+    let mut file = match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(p)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            eprintln!("{} already exists", p.display());
+            return Ok(());
+        }
+        Err(error) => return Err(error.into()),
+    };
+    file.write_all(CONFIG_TEMPLATE.as_bytes())?;
     println!("created {}", p.display());
     Ok(())
-}
-
-/// Determine the crate target name for a package.
-///
-/// Prefers the library target, falling back to the first available target or
-/// the package name if necessary.
-fn crate_target_name(pkg: &cargo_metadata::Package) -> String {
-    for target in &pkg.targets {
-        if target
-            .kind
-            .iter()
-            .any(|k| matches!(k, cargo_metadata::TargetKind::Lib))
-        {
-            return target.name.clone();
-        }
-    }
-    pkg.targets
-        .first()
-        .map(|t| t.name.clone())
-        .unwrap_or_else(|| pkg.name.replace('-', "_"))
 }
 
 #[derive(Clone, Debug)]
@@ -207,398 +263,45 @@ struct Meta {
 
 /// Root object emitted for any serialised output format.
 #[derive(Serialize)]
-struct OutputRoot<T: Serialize> {
+struct OutputRoot {
     /// Metadata about the run.
     meta: Meta,
     /// Per-crate analysis results.
-    crates: Vec<T>,
+    crates: Vec<OutputEntry>,
     /// Additional warnings.
     warnings: Warnings,
 }
 
-mod graphviz_dot {
-    use super::{CrateDetails, OutputEntry, OutputRoot};
-    use std::collections::HashSet;
-
-    fn efferent_couples(details: &CrateDetails, target: &str) -> usize {
-        details
-            .external_depends_on
-            .iter()
-            .filter(|(_, map)| map.contains_key(target))
-            .count()
-    }
-
-    fn sanitize(name: &str) -> String {
-        name.replace('-', "_")
-    }
-
-    pub(super) fn to_string(
-        root: &OutputRoot<OutputEntry>,
-        name_map: &[(String, String)],
-        label_edges: bool,
-        show_types: bool,
-        show_types_crates: &std::collections::HashSet<String>,
-    ) -> Result<String, Box<dyn std::error::Error>> {
-        let mut out = String::new();
-        out.push_str("digraph cargo_anatomy {\n");
-        out.push_str("    rankdir=LR;\n");
-        out.push_str("    node [shape=box];\n");
-
-        let show_all_crates = show_types && show_types_crates.is_empty();
-
-        for (i, (crate_name, _)) in name_map.iter().enumerate() {
-            if let Some(entry) = root.crates.get(i) {
-                let m = &entry.metrics;
-                let e = &entry.evaluation;
-                let detailed = show_all_crates || show_types_crates.contains(crate_name);
-                if detailed {
-                    out.push_str(&format!(
-                        "    subgraph cluster_{} {{\n",
-                        sanitize(crate_name)
-                    ));
-                    out.push_str(&format!(
-                        "        label=\"{}\\nn={} r={} h={:.2}\\nca={} ce={} a={:.2} i={:.2} d'={:.2}\\nA={:?} H={:?} I={:?} D'={:?}\";\n",
-                        crate_name,
-                        m.n,
-                        m.r,
-                        m.h,
-                        m.ca,
-                        m.ce,
-                        m.a,
-                        m.i,
-                        m.d_prime,
-                        e.a,
-                        e.h,
-                        e.i,
-                        e.d_prime,
-                    ));
-                    if let Some(details) = &entry.details {
-                        for class in &details.classes {
-                            let node_id = sanitize(&format!("{}_{}", crate_name, class.name));
-                            out.push_str(&format!(
-                                "        \"{}\" [label=\"{}\"];\n",
-                                node_id, class.name
-                            ));
-                        }
-                    }
-                    out.push_str("    }\n");
-                } else {
-                    out.push_str(&format!(
-                        "    \"{}\" [label=\"{}\\nn={} r={} h={:.2}\\nca={} ce={} a={:.2} i={:.2} d'={:.2}\\nA={:?} H={:?} I={:?} D'={:?}\"];\n",
-                        crate_name,
-                        crate_name,
-                        m.n,
-                        m.r,
-                        m.h,
-                        m.ca,
-                        m.ce,
-                        m.a,
-                        m.i,
-                        m.d_prime,
-                        e.a,
-                        e.h,
-                        e.i,
-                        e.d_prime,
-                    ));
-                }
-            }
-        }
-
-        let mut edges = HashSet::new();
-
-        for (i, (src, _)) in name_map.iter().enumerate() {
-            if let Some(src_entry) = root.crates.get(i) {
-                if let Some(src_details) = &src_entry.details {
-                    let src_detailed = show_all_crates || show_types_crates.contains(src);
-                    if src_detailed {
-                        for (s, targets) in &src_details.internal_depends_on {
-                            for t in targets {
-                                let id_src = sanitize(&format!("{}_{}", src, s));
-                                let id_dst = sanitize(&format!("{}_{}", src, t));
-                                out.push_str(&format!("    \"{}\" -> \"{}\";\n", id_src, id_dst));
-                            }
-                        }
-                    }
-                    for (s, maps) in &src_details.external_depends_on {
-                        for (dst_crate, types) in maps {
-                            if !name_map.iter().any(|(c, _)| c == dst_crate) {
-                                continue;
-                            }
-                            let dst_detailed =
-                                show_all_crates || show_types_crates.contains(dst_crate);
-                            if src_detailed && dst_detailed {
-                                for t in types {
-                                    let id_src = sanitize(&format!("{}_{}", src, s));
-                                    let id_dst = sanitize(&format!("{}_{}", dst_crate, t));
-                                    out.push_str(&format!(
-                                        "    \"{}\" -> \"{}\";\n",
-                                        id_src, id_dst
-                                    ));
-                                }
-                            } else if src_detailed && !dst_detailed {
-                                let id_src = sanitize(&format!("{}_{}", src, s));
-                                out.push_str(&format!(
-                                    "    \"{}\" -> \"{}\";\n",
-                                    id_src, dst_crate
-                                ));
-                            } else if !src_detailed && dst_detailed {
-                                for t in types {
-                                    let id_dst = sanitize(&format!("{}_{}", dst_crate, t));
-                                    out.push_str(&format!("    \"{}\" -> \"{}\";\n", src, id_dst));
-                                }
-                            } else {
-                                if !edges.insert((src.clone(), dst_crate.clone())) {
-                                    continue;
-                                }
-                                let ec = efferent_couples(src_details, dst_crate);
-                                if label_edges {
-                                    out.push_str(&format!(
-                                        "    \"{}\" -> \"{}\" [taillabel=\"{}\"];\n",
-                                        src, dst_crate, ec
-                                    ));
-                                } else {
-                                    out.push_str(&format!(
-                                        "    \"{}\" -> \"{}\";\n",
-                                        src, dst_crate
-                                    ));
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        out.push_str("}\n");
-        Ok(out)
-    }
-}
-
-mod mermaid {
-    use super::{CrateDetails, OutputEntry, OutputRoot};
-    use std::collections::HashSet;
-
-    fn efferent_couples(details: &CrateDetails, target: &str) -> usize {
-        details
-            .external_depends_on
-            .iter()
-            .filter(|(_, map)| map.contains_key(target))
-            .count()
-    }
-
-    fn sanitize(name: &str) -> String {
-        name.replace('-', "_")
-    }
-
-    pub(super) fn to_string(
-        root: &OutputRoot<OutputEntry>,
-        name_map: &[(String, String)],
-        label_edges: bool,
-        show_types: bool,
-        show_types_crates: &std::collections::HashSet<String>,
-    ) -> Result<String, Box<dyn std::error::Error>> {
-        let mut out = String::new();
-        out.push_str("graph LR\n");
-        let show_all_crates = show_types && show_types_crates.is_empty();
-        for (i, (crate_name, _)) in name_map.iter().enumerate() {
-            if let Some(entry) = root.crates.get(i) {
-                let id = sanitize(crate_name);
-                let m = &entry.metrics;
-                let e = &entry.evaluation;
-                let detailed = show_all_crates || show_types_crates.contains(crate_name);
-                if detailed {
-                    out.push_str(&format!(
-                        "    subgraph {}[\"{}<br/>n={} r={} h={:.2}<br/>ca={} ce={} a={:.2} i={:.2} d'={:.2}<br/>A={:?} H={:?} I={:?} D'={:?}\"]\n",
-                        id,
-                        crate_name,
-                        m.n,
-                        m.r,
-                        m.h,
-                        m.ca,
-                        m.ce,
-                        m.a,
-                        m.i,
-                        m.d_prime,
-                        e.a,
-                        e.h,
-                        e.i,
-                        e.d_prime,
-                    ));
-                    if let Some(details) = &entry.details {
-                        let mut nodes: std::collections::BTreeSet<&str> =
-                            details.classes.iter().map(|c| c.name.as_str()).collect();
-                        for key in details.internal_depends_on.keys() {
-                            nodes.insert(key);
-                        }
-                        for key in details.internal_depended_by.keys() {
-                            nodes.insert(key);
-                        }
-                        for key in details.external_depends_on.keys() {
-                            nodes.insert(key);
-                        }
-                        for key in details.external_depended_by.keys() {
-                            nodes.insert(key);
-                        }
-                        for name in nodes.into_iter().filter(|n| *n != "__crate_root") {
-                            let node_id = sanitize(&format!("{}_{}", crate_name, name));
-                            out.push_str(&format!("        {}[\"{}\"]\n", node_id, name));
-                        }
-                    }
-                    out.push_str("    end\n");
-                } else {
-                    out.push_str(&format!(
-                        "    {}[\"{}<br/>n={} r={} h={:.2}<br/>ca={} ce={} a={:.2} i={:.2} d'={:.2}<br/>A={:?} H={:?} I={:?} D'={:?}\"]\n",
-                        id,
-                        crate_name,
-                        m.n,
-                        m.r,
-                        m.h,
-                        m.ca,
-                        m.ce,
-                        m.a,
-                        m.i,
-                        m.d_prime,
-                        e.a,
-                        e.h,
-                        e.i,
-                        e.d_prime,
-                    ));
-                }
-            }
-        }
-
-        let mut edges = HashSet::new();
-
-        for (i, (src, _)) in name_map.iter().enumerate() {
-            if let Some(src_entry) = root.crates.get(i) {
-                if let Some(src_details) = &src_entry.details {
-                    let src_detailed = show_all_crates || show_types_crates.contains(src);
-                    if src_detailed {
-                        for (s, targets) in &src_details.internal_depends_on {
-                            for t in targets {
-                                let id_src = sanitize(&format!("{}_{}", src, s));
-                                let id_dst = sanitize(&format!("{}_{}", src, t));
-                                out.push_str(&format!("    {} --> {}\n", id_src, id_dst));
-                            }
-                        }
-                    }
-                    for (s, maps) in &src_details.external_depends_on {
-                        for (dst_crate, types) in maps {
-                            if !name_map.iter().any(|(c, _)| c == dst_crate) {
-                                continue;
-                            }
-                            let dst_detailed =
-                                show_all_crates || show_types_crates.contains(dst_crate);
-                            if src_detailed && dst_detailed {
-                                for t in types {
-                                    let id_src = sanitize(&format!("{}_{}", src, s));
-                                    let id_dst = sanitize(&format!("{}_{}", dst_crate, t));
-                                    out.push_str(&format!("    {} --> {}\n", id_src, id_dst));
-                                }
-                            } else if src_detailed && !dst_detailed {
-                                let id_src = sanitize(&format!("{}_{}", src, s));
-                                let id_dst = sanitize(dst_crate);
-                                out.push_str(&format!("    {} --> {}\n", id_src, id_dst));
-                            } else if !src_detailed && dst_detailed {
-                                let id_src = sanitize(src);
-                                for t in types {
-                                    let id_dst = sanitize(&format!("{}_{}", dst_crate, t));
-                                    out.push_str(&format!("    {} --> {}\n", id_src, id_dst));
-                                }
-                            } else {
-                                if !edges.insert((src.clone(), dst_crate.clone())) {
-                                    continue;
-                                }
-                                let id_src = sanitize(src);
-                                let id_dst = sanitize(dst_crate);
-                                let ec = efferent_couples(src_details, dst_crate);
-                                if label_edges {
-                                    out.push_str(&format!(
-                                        "    {} --|{}|--> {}\n",
-                                        id_src, ec, id_dst
-                                    ));
-                                } else {
-                                    out.push_str(&format!("    {} --> {}\n", id_src, id_dst));
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        Ok(out)
-    }
-}
-
-/// Helper trait for converting analysis data into a serialisable `OutputEntry`.
-trait IntoOutput: Clone + Serialize {
-    fn into_output(self, package_name: String) -> OutputEntry;
-}
-
-/// Pair of metrics and their evaluation used when only summary information is emitted.
-#[derive(Clone, Serialize)]
-struct MetricsWithEval {
-    /// Raw metrics for a crate.
-    metrics: cargo_anatomy::Metrics,
-    /// Evaluation of those metrics.
-    evaluation: cargo_anatomy::Evaluation,
-}
-
-impl IntoOutput for MetricsWithEval {
-    fn into_output(self, package_name: String) -> OutputEntry {
-        OutputEntry {
-            crate_name: package_name,
-            metrics: self.metrics,
-            evaluation: self.evaluation,
-            details: None,
-        }
-    }
-}
-
-impl IntoOutput for cargo_anatomy::CrateDetail {
-    fn into_output(self, package_name: String) -> OutputEntry {
-        OutputEntry {
-            crate_name: package_name,
-            metrics: self.metrics,
-            evaluation: self.evaluation,
-            details: Some(CrateDetails {
-                kind: self.kind,
-                classes: self.classes,
-                internal_depends_on: self.internal_depends_on,
-                internal_depended_by: self.internal_depended_by,
-                external_depends_on: self.external_depends_on,
-                external_depended_by: self.external_depended_by,
-            }),
-        }
-    }
-}
-
-/// Serialise analysis results to the requested output format.
-///
-/// The `map` is keyed by crate name and contains either metrics or detailed
-/// information. `name_map` maps crate names to package names, and `format`
-/// selects the encoder (`json`, `yaml`, `dot`, or `mermaid`).
-#[allow(clippy::too_many_arguments)]
-fn emit_results<T>(
-    map: std::collections::HashMap<String, T>,
+fn emit_results(
+    mut details: HashMap<String, CrateDetail>,
     name_map: &[(String, String)],
     cycles: Vec<Vec<String>>,
-    format: &str,
-    label_edges: bool,
-    show_types: bool,
-    show_types_crates: &std::collections::HashSet<String>,
+    format: OutputFormat,
+    include_details: bool,
+    show_types_crates: &HashSet<String>,
     config: cargo_anatomy::Config,
-) -> Result<(), Box<dyn std::error::Error>>
-where
-    T: IntoOutput,
-{
-    let mut out = Vec::new();
-    for (crate_name, package_name) in name_map {
-        if let Some(item) = map.get(crate_name) {
-            out.push(item.clone().into_output(package_name.clone()));
-        }
-    }
+) -> Result<(), Box<dyn std::error::Error>> {
+    let crates = name_map
+        .iter()
+        .map(|(crate_name, package_name)| {
+            let detail = details
+                .remove(crate_name)
+                .expect("every package has analysis results");
+            OutputEntry {
+                crate_name: package_name.clone(),
+                metrics: detail.metrics,
+                evaluation: detail.evaluation,
+                details: include_details.then_some(CrateDetails {
+                    kind: detail.kind,
+                    classes: detail.classes,
+                    internal_depends_on: detail.internal_depends_on,
+                    internal_depended_by: detail.internal_depended_by,
+                    external_depends_on: detail.external_depends_on,
+                    external_depended_by: detail.external_depended_by,
+                }),
+            }
+        })
+        .collect();
     let root = OutputRoot {
         meta: Meta {
             cargo_anatomy: ToolInfo {
@@ -607,37 +310,97 @@ where
             },
             config,
         },
-        crates: out,
+        crates,
         warnings: Warnings {
             dependency_cycles: cycles,
         },
     };
     let out_str = match format {
-        "json" => cargo_anatomy::loc_try!(serde_json::to_string(&root)),
-        "yaml" => cargo_anatomy::loc_try!(serde_norway::to_string(&root)),
-        "dot" => cargo_anatomy::loc_try!(graphviz_dot::to_string(
-            &root,
+        OutputFormat::Json => cargo_anatomy::loc_try!(serde_json::to_string(&root)),
+        OutputFormat::Yaml => cargo_anatomy::loc_try!(serde_norway::to_string(&root)),
+        OutputFormat::Dot => diagram::render(
+            &root.crates,
             name_map,
-            label_edges,
-            show_types,
             show_types_crates,
-        )),
-        "mermaid" => {
-            cargo_anatomy::loc_try!(mermaid::to_string(
-                &root,
-                name_map,
-                label_edges,
-                show_types,
-                show_types_crates
-            ))
-        }
-        other => {
-            eprintln!("unknown output format: {}", other);
-            return Ok(());
-        }
+            diagram::Format::Dot,
+        ),
+        OutputFormat::Mermaid => diagram::render(
+            &root.crates,
+            name_map,
+            show_types_crates,
+            diagram::Format::Mermaid,
+        ),
     };
     println!("{}", out_str);
     Ok(())
+}
+
+fn select_packages<'a>(
+    metadata: &'a cargo_metadata::Metadata,
+    include_external: bool,
+    scopes: &[ExternalScope],
+) -> Result<Vec<&'a cargo_metadata::Package>, Box<dyn std::error::Error>> {
+    let workspace: HashSet<_> = metadata.workspace_members.iter().collect();
+    if !include_external {
+        return Ok(metadata
+            .packages
+            .iter()
+            .filter(|pkg| workspace.contains(&pkg.id))
+            .collect());
+    }
+    if scopes.is_empty() {
+        return Ok(metadata.packages.iter().collect());
+    }
+    let resolve = metadata
+        .resolve
+        .as_ref()
+        .ok_or("no resolved Cargo dependency graph")?;
+    let packages: HashMap<_, _> = metadata.packages.iter().map(|pkg| (&pkg.id, pkg)).collect();
+    let mut external = HashSet::new();
+    for pkg in &metadata.packages {
+        if !workspace.contains(&pkg.id) {
+            let crate_name = crate_target_name(pkg);
+            if scopes
+                .iter()
+                .any(|scope| scope.matches_package(pkg.name.as_str(), &crate_name))
+            {
+                external.insert(&pkg.id);
+            }
+        }
+    }
+    for node in resolve
+        .nodes
+        .iter()
+        .filter(|node| workspace.contains(&node.id))
+    {
+        let source = packages[&node.id];
+        for dep in node.deps.iter().filter(|dep| !workspace.contains(&dep.pkg)) {
+            let target = packages[&dep.pkg];
+            if source.dependencies.iter().any(|declared| {
+                declared.name == target.name.as_str()
+                    && declared.req.matches(&target.version)
+                    && declared.rename.as_ref().map_or_else(
+                        || crate_target_name(target) == dep.name,
+                        |alias| alias.replace('-', "_") == dep.name,
+                    )
+                    && scopes.iter().any(|scope| {
+                        scope.matches_dependency(
+                            declared.rename.as_deref().unwrap_or(&declared.name),
+                        )
+                    })
+            }) {
+                external.insert(&dep.pkg);
+            }
+        }
+    }
+    if external.is_empty() {
+        return Err("no external crates matched --external-scope".into());
+    }
+    Ok(metadata
+        .packages
+        .iter()
+        .filter(|pkg| workspace.contains(&pkg.id) || external.contains(&pkg.id))
+        .collect())
 }
 
 /// Entry point for the `cargo-anatomy` CLI.
@@ -678,6 +441,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Arg::new("manifest-path")
                 .long("manifest-path")
                 .value_name("PATH")
+                .value_parser(clap::value_parser!(PathBuf))
                 .help("Path to Cargo.toml to analyze"),
         )
         .arg(
@@ -722,6 +486,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .long("output")
                 .help("Output format: json, yaml, dot or mermaid")
                 .value_name("FORMAT")
+                .value_parser(OutputFormat::parse)
                 .default_value("json"),
         )
         .arg(
@@ -729,30 +494,39 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .short('c')
                 .long("config")
                 .help("Path to evaluation config file")
-                .value_name("FILE"),
+                .value_name("FILE")
+                .value_parser(clap::value_parser!(PathBuf)),
         )
         .arg(
             Arg::new("h-lt")
                 .long("h-lt")
+                .allow_negative_numbers(true)
                 .value_name("VAL")
+                .value_parser(finite_threshold)
                 .help("Fail if H < VAL (experimental)"),
         )
         .arg(
             Arg::new("h-le")
                 .long("h-le")
+                .allow_negative_numbers(true)
                 .value_name("VAL")
+                .value_parser(finite_threshold)
                 .help("Fail if H <= VAL (experimental)"),
         )
         .arg(
             Arg::new("d-prime-gt")
                 .long("d-prime-gt")
+                .allow_negative_numbers(true)
                 .value_name("VAL")
+                .value_parser(finite_threshold)
                 .help("Fail if D' > VAL (experimental)"),
         )
         .arg(
             Arg::new("d-prime-ge")
                 .long("d-prime-ge")
+                .allow_negative_numbers(true)
                 .value_name("VAL")
+                .value_parser(finite_threshold)
                 .help("Fail if D' >= VAL (experimental)"),
         )
         .arg(
@@ -767,8 +541,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     if let Some(("init", sub_m)) = matches.subcommand() {
         let path = sub_m
-            .get_one::<String>("path")
-            .map(PathBuf::from)
+            .get_one::<PathBuf>("path")
+            .cloned()
             .unwrap_or_else(|| PathBuf::from(".anatomy.toml"));
         return init_config(path);
     }
@@ -791,9 +565,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ));
     }
     let show_all = matches.get_flag("all");
-    let manifest_path = matches
-        .get_one::<String>("manifest-path")
-        .map(PathBuf::from);
+    let manifest_path = matches.get_one::<PathBuf>("manifest-path");
     let show_types_crates_all = matches.get_flag("show-types-crates-all");
     let raw_show_types_crates: std::collections::HashSet<String> = matches
         .get_many::<String>("show-types-crates")
@@ -801,22 +573,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .flatten()
         .map(|s| s.to_string())
         .collect();
-    let format = matches
-        .get_one::<String>("output")
-        .map(|s| s.as_str())
-        .unwrap_or("json");
-    let h_lt = matches
-        .get_one::<String>("h-lt")
-        .and_then(|s| s.parse::<f64>().ok());
-    let h_le = matches
-        .get_one::<String>("h-le")
-        .and_then(|s| s.parse::<f64>().ok());
-    let d_prime_gt = matches
-        .get_one::<String>("d-prime-gt")
-        .and_then(|s| s.parse::<f64>().ok());
-    let d_prime_ge = matches
-        .get_one::<String>("d-prime-ge")
-        .and_then(|s| s.parse::<f64>().ok());
+    let format = *matches.get_one::<OutputFormat>("output").unwrap();
+    let h_lt = matches.get_one::<f64>("h-lt").copied();
+    let h_le = matches.get_one::<f64>("h-le").copied();
+    let d_prime_gt = matches.get_one::<f64>("d-prime-gt").copied();
+    let d_prime_ge = matches.get_one::<f64>("d-prime-ge").copied();
 
     let mut cmd = cargo_metadata::MetadataCommand::new();
     if let Some(path) = manifest_path {
@@ -838,222 +599,57 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
 
-    let config_path: Option<PathBuf> = matches
-        .get_one::<String>("config")
-        .map(PathBuf::from)
-        .or_else(|| {
-            let default = Path::new(&metadata.workspace_root).join(".anatomy.toml");
-            if default.exists() {
-                Some(default)
-            } else {
-                None
-            }
-        });
-
-    let eval_thresholds = if let Some(ref path) = config_path {
-        match std::fs::read_to_string(path) {
-            Ok(s) => match toml::from_str::<cargo_anatomy::Config>(&s) {
-                Ok(cfg) => cfg.evaluation,
-                Err(e) => {
-                    eprintln!("failed to parse config: {}", e);
-                    cargo_anatomy::EvaluationThresholds::default()
-                }
-            },
-            Err(e) => {
-                eprintln!("failed to read config: {}", e);
-                cargo_anatomy::EvaluationThresholds::default()
-            }
-        }
+    let config_used = if let Some(path) = matches.get_one::<PathBuf>("config") {
+        read_config(path)?
     } else {
-        cargo_anatomy::EvaluationThresholds::default()
+        let default = Path::new(&metadata.workspace_root).join(".anatomy.toml");
+        if default.try_exists()? {
+            read_config(&default)?
+        } else {
+            cargo_anatomy::Config::default()
+        }
     };
-    let config_used = cargo_anatomy::Config {
-        evaluation: eval_thresholds.clone(),
-    };
+    let eval_thresholds = &config_used.evaluation;
     info!(
         "found {} workspace members",
         metadata.workspace_members.len()
     );
 
-    // Parse all crates first
-    let mut crates = Vec::new();
+    let packages = select_packages(&metadata, include_external, &external_scopes)?;
+    let results = analyze_cargo_packages(&metadata, &packages, eval_thresholds)?;
+    let mut show_types_crates = HashSet::new();
     let mut name_map = Vec::new();
-    let mut kind_map = HashMap::new();
-    let mut seen = HashSet::new();
-
-    let workspace_ids: HashSet<cargo_metadata::PackageId> =
-        metadata.workspace_members.iter().cloned().collect();
-    let selected_external_ids: HashSet<cargo_metadata::PackageId> = if !include_external {
-        HashSet::new()
-    } else if external_scopes.is_empty() {
-        metadata
-            .packages
-            .iter()
-            .filter(|pkg| !workspace_ids.contains(&pkg.id))
-            .map(|pkg| pkg.id.clone())
-            .collect()
-    } else {
-        let resolve = metadata.resolve.as_ref().ok_or_else(|| {
-            cargo_anatomy::error_with_location("failed to resolve dependency graph")
-        })?;
-        let package_by_id: HashMap<cargo_metadata::PackageId, &cargo_metadata::Package> = metadata
-            .packages
-            .iter()
-            .map(|pkg| (pkg.id.clone(), pkg))
-            .collect();
-        let crate_name_by_id: HashMap<cargo_metadata::PackageId, String> = metadata
-            .packages
-            .iter()
-            .map(|pkg| (pkg.id.clone(), crate_target_name(pkg)))
-            .collect();
-        let mut roots = HashSet::new();
-        for (id, pkg) in &package_by_id {
-            if workspace_ids.contains(id) {
-                continue;
-            }
-            let crate_name = crate_name_by_id
-                .get(id)
-                .map(String::as_str)
-                .unwrap_or(pkg.name.as_str());
-            if external_scopes
-                .iter()
-                .any(|scope| scope.matches_package(pkg.name.as_str(), crate_name))
-            {
-                roots.insert(id.clone());
-            }
+    let mut details_map = HashMap::new();
+    for result in results {
+        if (show_types_crates_all && result.detail.kind == CrateKind::Workspace)
+            || [&result.crate_name, &result.package_name, &result.graph_name]
+                .into_iter()
+                .any(|name| raw_show_types_crates.contains(name))
+        {
+            show_types_crates.insert(result.graph_name.clone());
         }
-        for node in &resolve.nodes {
-            if !workspace_ids.contains(&node.id) {
-                continue;
-            }
-            for dep in &node.deps {
-                if !workspace_ids.contains(&dep.pkg)
-                    && external_scopes
-                        .iter()
-                        .any(|scope| scope.matches_dependency(dep.name.as_str()))
-                {
-                    roots.insert(dep.pkg.clone());
-                }
-            }
-        }
-        if roots.is_empty() {
-            return Err(cargo_anatomy::error_with_location(
-                "no external crates matched --external-scope",
-            ));
-        }
-
-        roots
-    };
-    let packages: Vec<&cargo_metadata::Package> = metadata
-        .packages
-        .iter()
-        .filter(|pkg| workspace_ids.contains(&pkg.id) || selected_external_ids.contains(&pkg.id))
-        .collect();
-
-    for package in packages {
-        let crate_name = crate_target_name(package);
-        if !seen.insert(crate_name.clone()) {
-            continue;
-        }
-        let files = cargo_anatomy::loc_try!(parse_package(package));
-        name_map.push((crate_name.clone(), package.name.to_string()));
-        let kind = if metadata.workspace_members.contains(&package.id) {
-            CrateKind::Workspace
-        } else {
-            CrateKind::External
-        };
-        kind_map.insert(crate_name.clone(), kind);
-        crates.push((crate_name, files));
-    }
-
-    // Using a HashSet prevents duplicates when `--show-types-crates` and
-    // `--show-types-crates-all` are combined.
-    let mut show_types_crates = std::collections::HashSet::new();
-    for name in &raw_show_types_crates {
-        if let Some((crate_name, _)) = name_map.iter().find(|(c, p)| c == name || p == name) {
-            show_types_crates.insert(crate_name.clone());
-        }
-    }
-    if show_types_crates_all {
-        for (name, kind) in &kind_map {
-            if *kind == CrateKind::Workspace {
-                show_types_crates.insert(name.clone());
-            }
-        }
-    }
-    let show_types = !show_types_crates.is_empty();
-
-    let mut details_map = analyze_workspace_details_with_thresholds(&crates, &eval_thresholds);
-    for (name, detail) in details_map.iter_mut() {
-        if let Some(k) = kind_map.get(name) {
-            detail.kind = *k;
-        }
+        name_map.push((result.graph_name.clone(), result.package_name));
+        details_map.insert(result.graph_name, result.detail);
     }
     let cycles = cargo_anatomy::dependency_cycles(&details_map);
 
-    let mut threshold_failed = false;
-    for detail in details_map.values() {
-        if let Some(th) = h_lt {
-            if detail.metrics.h < th {
-                threshold_failed = true;
-            }
-        }
-        if let Some(th) = h_le {
-            if detail.metrics.h <= th {
-                threshold_failed = true;
-            }
-        }
-        if let Some(th) = d_prime_gt {
-            if detail.metrics.d_prime > th {
-                threshold_failed = true;
-            }
-        }
-        if let Some(th) = d_prime_ge {
-            if detail.metrics.d_prime >= th {
-                threshold_failed = true;
-            }
-        }
-    }
+    let threshold_failed = details_map.values().any(|detail| {
+        let metrics = &detail.metrics;
+        h_lt.is_some_and(|limit| metrics.h < limit)
+            || h_le.is_some_and(|limit| metrics.h <= limit)
+            || d_prime_gt.is_some_and(|limit| metrics.d_prime > limit)
+            || d_prime_ge.is_some_and(|limit| metrics.d_prime >= limit)
+    });
 
-    if show_all {
-        cargo_anatomy::loc_try!(emit_results(
-            details_map,
-            &name_map,
-            cycles,
-            format,
-            show_all,
-            show_types,
-            &show_types_crates,
-            config_used.clone()
-        ));
-    } else {
-        let metrics_map: HashMap<String, MetricsWithEval> = details_map
-            .into_iter()
-            .map(|(k, v)| {
-                let eval = cargo_anatomy::evaluate_metrics_with(&v.metrics, &eval_thresholds);
-                (
-                    k,
-                    MetricsWithEval {
-                        metrics: v.metrics,
-                        evaluation: eval,
-                    },
-                )
-            })
-            .collect();
-        for (_, package_name) in &name_map {
-            info!("processing crate {}", package_name);
-        }
-        cargo_anatomy::loc_try!(emit_results(
-            metrics_map,
-            &name_map,
-            cycles,
-            format,
-            false,
-            show_types,
-            &show_types_crates,
-            config_used
-        ));
-    }
+    emit_results(
+        details_map,
+        &name_map,
+        cycles,
+        format,
+        show_all,
+        &show_types_crates,
+        config_used,
+    )?;
     if threshold_failed {
         std::process::exit(1);
     }
