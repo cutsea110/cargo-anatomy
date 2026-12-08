@@ -1,4 +1,4 @@
-use crate::{CrateDetails, OutputEntry};
+use crate::{layout, CrateDetails, OutputEntry};
 use cargo_anatomy::ClassKind;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write;
@@ -75,13 +75,24 @@ impl<'a> Node<'a> {
         )
     }
 
-    fn draw(&self, out: &mut String, format: Format) {
+    /// The identifiers this node draws: its symbols when expanded, else itself.
+    fn leaves(&self) -> Vec<&str> {
+        if self.expanded {
+            self.symbols.values().map(String::as_str).collect()
+        } else {
+            vec![&self.id]
+        }
+    }
+
+    fn draw(&self, out: &mut String, format: Format, order: &Order<'_>) {
         let id = &self.id;
+        let mut symbols: Vec<_> = self.symbols.iter().collect();
+        symbols.sort_by_key(|(_, id)| order.place(id));
         match format {
             Format::Dot if self.expanded => {
                 writeln!(out, "    subgraph cluster_{id} {{").unwrap();
                 writeln!(out, "        label=\"{}\";", self.label("\\n")).unwrap();
-                for (name, id) in &self.symbols {
+                for (name, id) in &symbols {
                     writeln!(out, "        \"{id}\" [label=\"{name}\"];").unwrap();
                 }
                 writeln!(out, "    }}").unwrap();
@@ -91,7 +102,7 @@ impl<'a> Node<'a> {
             }
             Format::Mermaid if self.expanded => {
                 writeln!(out, "    subgraph {id}[\"{}\"]", self.label("<br/>")).unwrap();
-                for (name, id) in &self.symbols {
+                for (name, id) in &symbols {
                     writeln!(out, "        {id}[\"{name}\"]").unwrap();
                 }
                 writeln!(out, "    end").unwrap();
@@ -194,27 +205,39 @@ pub(crate) fn render(
         .zip(&nodes)
         .collect();
 
-    for node in &nodes {
-        node.draw(&mut out, format);
-    }
+    let mut edges = Vec::new();
     match options.graph {
         Graph::Cargo(dependencies) => {
             for (source, destinations) in dependencies {
-                draw_cargo_edges(
-                    &mut out,
-                    by_name[source.as_str()],
-                    destinations,
-                    &by_name,
-                    format,
-                );
+                cargo_edges(&mut edges, by_name[source.as_str()], destinations, &by_name);
             }
         }
         Graph::Types | Graph::Symbols => {
             let count_symbols = matches!(options.graph, Graph::Symbols);
             for node in &nodes {
-                draw_source_edges(&mut out, node, &by_name, format, count_symbols);
+                source_edges(&mut edges, node, &by_name, count_symbols);
             }
         }
+    }
+
+    // Renderers start their own crossing reduction from the order in which nodes
+    // and edges are written, so write them in an order that already has few
+    // crossings. Identifiers were allocated above and do not depend on it.
+    let order = Order::new(&nodes, &edges);
+    let mut ordered: Vec<_> = nodes.iter().collect();
+    ordered.sort_by_key(|node| node.leaves().into_iter().map(|id| order.place(id)).min());
+    edges.sort_by_key(|edge| {
+        let [rank, position, symbol_rank, symbol_position] = order.place(edge.target);
+        (
+            order.place(edge.source),
+            [position, rank, symbol_position, symbol_rank],
+        )
+    });
+    for node in ordered {
+        node.draw(&mut out, format, &order);
+    }
+    for edge in &edges {
+        edge.draw(&mut out, format);
     }
     if matches!(format, Format::Dot) {
         out.push_str("}\n");
@@ -222,12 +245,100 @@ pub(crate) fn render(
     out
 }
 
-fn draw_cargo_edges(
-    out: &mut String,
-    node: &Node<'_>,
+/// Where the layered layout puts each drawn identifier: the rank and position
+/// of its package among the packages, then its own rank and position among
+/// the symbols of that package. Laying out packages first keeps the symbols
+/// of an expanded package together, as its subgraph requires.
+struct Order<'a>(HashMap<&'a str, [usize; 4]>);
+
+impl<'a> Order<'a> {
+    fn new(nodes: &'a [Node<'a>], edges: &[Edge<'a>]) -> Self {
+        // The package and the index within it of each identifier.
+        let owners: HashMap<_, _> = nodes
+            .iter()
+            .enumerate()
+            .flat_map(|(package, node)| {
+                node.leaves()
+                    .into_iter()
+                    .enumerate()
+                    .map(move |(index, id)| (id, (package, index)))
+            })
+            .collect();
+        let mut between = BTreeSet::new();
+        let mut within = vec![BTreeSet::new(); nodes.len()];
+        for edge in edges {
+            let (source, source_index) = owners[edge.source];
+            let (target, target_index) = owners[edge.target];
+            if source == target {
+                within[source].insert((source_index, target_index));
+            } else {
+                between.insert((source, target));
+            }
+        }
+        let packages = layout::place(nodes.len(), &between);
+        let mut places = HashMap::new();
+        for ((node, (rank, position)), within) in nodes.iter().zip(packages).zip(within) {
+            let leaves = node.leaves();
+            let symbols = layout::place(leaves.len(), &within);
+            for (id, (symbol_rank, symbol_position)) in leaves.into_iter().zip(symbols) {
+                places.insert(id, [rank, position, symbol_rank, symbol_position]);
+            }
+        }
+        Self(places)
+    }
+
+    fn place(&self, id: &str) -> [usize; 4] {
+        self.0[id]
+    }
+}
+
+enum Label {
+    None,
+    Text(String),
+    /// The count of the original type diagram, whose Mermaid form is kept.
+    TypeCount(usize),
+}
+
+struct Edge<'a> {
+    source: &'a str,
+    target: &'a str,
+    label: Label,
+}
+
+impl Edge<'_> {
+    fn draw(&self, out: &mut String, format: Format) {
+        let (source, target) = (self.source, self.target);
+        match (format, &self.label) {
+            (Format::Dot, Label::None) => writeln!(out, "    \"{source}\" -> \"{target}\";"),
+            (Format::Dot, Label::Text(label)) => {
+                writeln!(
+                    out,
+                    "    \"{source}\" -> \"{target}\" [taillabel=\"{label}\"];"
+                )
+            }
+            (Format::Dot, Label::TypeCount(count)) => {
+                writeln!(
+                    out,
+                    "    \"{source}\" -> \"{target}\" [taillabel=\"{count}\"];"
+                )
+            }
+            (Format::Mermaid, Label::None) => writeln!(out, "    {source} --> {target}"),
+            (Format::Mermaid, Label::Text(label)) => {
+                writeln!(out, "    {source} -->|\"{label}\"| {target}")
+            }
+            (Format::Mermaid, Label::TypeCount(count)) => {
+                writeln!(out, "    {source} --|{count}|--> {target}")
+            }
+        }
+        .unwrap();
+    }
+}
+
+fn cargo_edges<'a>(
+    edges: &mut Vec<Edge<'a>>,
+    node: &'a Node<'a>,
     destinations: &BTreeSet<String>,
-    nodes: &HashMap<&str, &Node<'_>>,
-    format: Format,
+    nodes: &HashMap<&str, &'a Node<'a>>,
 ) {
     let details = node
         .entry
@@ -240,23 +351,23 @@ fn draw_cargo_edges(
         .flat_map(|packages| packages.keys())
         .collect();
     for destination in destinations {
-        let label =
-            (!symbol_destinations.contains(destination)).then_some("no resolved symbol edge");
-        draw_edge(
-            out,
-            &node.id,
-            &nodes[destination.as_str()].id,
+        let label = if symbol_destinations.contains(destination) {
+            Label::None
+        } else {
+            Label::Text("no resolved symbol edge".to_string())
+        };
+        edges.push(Edge {
+            source: &node.id,
+            target: &nodes[destination.as_str()].id,
             label,
-            format,
-        );
+        });
     }
 }
 
-fn draw_source_edges(
-    out: &mut String,
-    node: &Node<'_>,
-    nodes: &HashMap<&str, &Node<'_>>,
-    format: Format,
+fn source_edges<'a>(
+    edges: &mut Vec<Edge<'a>>,
+    node: &'a Node<'a>,
+    nodes: &HashMap<&str, &'a Node<'a>>,
     count_symbols: bool,
 ) {
     let Some(details) = &node.entry.details else {
@@ -265,7 +376,11 @@ fn draw_source_edges(
     if node.expanded {
         for (source, targets) in &details.internal_depends_on {
             for target in targets {
-                draw_edge(out, node.symbol(source), node.symbol(target), None, format);
+                edges.push(Edge {
+                    source: node.symbol(source),
+                    target: node.symbol(target),
+                    label: Label::None,
+                });
             }
         }
     }
@@ -295,26 +410,21 @@ fn draw_source_edges(
         }
     }
     for (source, target) in individual {
-        draw_edge(out, source, target, None, format);
+        edges.push(Edge {
+            source,
+            target,
+            label: Label::None,
+        });
     }
     for (target, count) in packages {
-        if matches!(format, Format::Mermaid) && !count_symbols {
-            // Preserve the output of the original type diagram.
-            writeln!(out, "    {} --|{count}|--> {target}", node.id).unwrap();
-        } else {
-            draw_edge(out, &node.id, target, Some(&count.to_string()), format);
-        }
+        edges.push(Edge {
+            source: &node.id,
+            target,
+            label: if count_symbols {
+                Label::Text(count.to_string())
+            } else {
+                Label::TypeCount(count)
+            },
+        });
     }
-}
-
-fn draw_edge(out: &mut String, src: &str, dst: &str, label: Option<&str>, format: Format) {
-    match (format, label) {
-        (Format::Dot, Some(label)) => {
-            writeln!(out, "    \"{src}\" -> \"{dst}\" [taillabel=\"{label}\"];")
-        }
-        (Format::Dot, None) => writeln!(out, "    \"{src}\" -> \"{dst}\";"),
-        (Format::Mermaid, Some(label)) => writeln!(out, "    {src} -->|\"{label}\"| {dst}"),
-        (Format::Mermaid, None) => writeln!(out, "    {src} --> {dst}"),
-    }
-    .unwrap();
 }

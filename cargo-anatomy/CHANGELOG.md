@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Changed
+
+- Write the nodes and edges of DOT and Mermaid diagrams in an order chosen by a layered layout heuristic so that renderers start from a drawing with fewer edge crossings. The nodes, edges and labels are unchanged; only their order in the output differs, and the order now depends on the selected `--graph` view.
+
 ## [0.9.0] - 2026-12-08
 
 ### Changed

@@ -140,6 +140,70 @@ fn outputs_dot() {
 }
 
 #[test]
+fn diagrams_order_nodes_and_edges_to_reduce_crossings() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    // In name order `a -> d` and `b -> c` cross; drawing `d` above `c` avoids it.
+    for (name, dependency) in [("a", Some("d")), ("b", Some("c")), ("c", None), ("d", None)] {
+        std::fs::create_dir_all(root.join(name).join("src")).unwrap();
+        let (dependencies, source) = match dependency {
+            Some(dependency) => (
+                format!("[dependencies]\n{dependency} = {{ path = \"../{dependency}\" }}\n"),
+                format!("pub struct Local;\npub fn run(_: {dependency}::Item) {{}}\n"),
+            ),
+            None => (String::new(), "pub struct Item;\n".to_string()),
+        };
+        std::fs::write(
+            root.join(name).join("Cargo.toml"),
+            format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n{dependencies}"),
+        )
+        .unwrap();
+        std::fs::write(root.join(name).join("src/lib.rs"), source).unwrap();
+    }
+    std::fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"a\", \"b\", \"c\", \"d\"]\n",
+    )
+    .unwrap();
+
+    for (args, edges) in [
+        (
+            &["-a", "-o", "mermaid"][..],
+            ["a --|1|--> d", "b --|1|--> c"],
+        ),
+        (
+            &["--graph=symbols", "-o", "mermaid"][..],
+            [r#"a -->|"1"| d"#, r#"b -->|"1"| c"#],
+        ),
+        (
+            &["--graph=cargo", "-o", "mermaid"][..],
+            ["a --> d", "b --> c"],
+        ),
+        (&["-a", "-o", "dot"][..], [r#""a" -> "d""#, r#""b" -> "c""#]),
+    ] {
+        let mut cmd = cargo_bin_cmd!("cargo-anatomy");
+        cmd.args(args).current_dir(root);
+        let out = cmd.assert().success().get_output().stdout.clone();
+        let out = String::from_utf8(out).unwrap();
+        let at = |needle: &str| {
+            out.find(needle)
+                .unwrap_or_else(|| panic!("missing {needle} in {out}"))
+        };
+        let node = |name: &str| {
+            if out.contains("digraph") {
+                at(&format!("\"{name}\" ["))
+            } else {
+                at(&format!("    {name}["))
+            }
+        };
+        assert!(node("a") < node("b"), "{out}");
+        assert!(node("b") < node("d"), "{out}");
+        assert!(node("d") < node("c"), "{out}");
+        assert!(at(edges[0]) < at(edges[1]), "{out}");
+    }
+}
+
+#[test]
 fn outputs_mermaid() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir(dir.path().join("foo-bar")).unwrap();
@@ -715,14 +779,16 @@ fn compares_cargo_dependencies_with_source_uses() {
             "{cargo}"
         );
     }
+    // Each view orders nodes for its own edges, so compare the nodes as sets.
+    let nodes = |graph: &str| -> std::collections::BTreeSet<String> {
+        graph
+            .lines()
+            .filter(|line| line.contains("[\""))
+            .map(str::to_owned)
+            .collect()
+    };
     for graph in [symbols, cargo] {
-        assert!(
-            graph
-                .lines()
-                .filter(|line| line.contains("[\""))
-                .eq(types.lines().filter(|line| line.contains("[\""))),
-            "{graph}"
-        );
+        assert_eq!(nodes(&graph), nodes(&types), "{graph}");
     }
 }
 

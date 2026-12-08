@@ -4,6 +4,7 @@
 //! them as a `cargo` subcommand. It can inspect an entire workspace and emit
 //! human readable or JSON reports describing structural metrics.
 mod diagram;
+mod layout;
 
 use cargo_anatomy::{
     analyze_cargo_packages_for_host, cargo_dependency_graph, crate_target_name, AnalysisHost,

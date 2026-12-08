@@ -146,6 +146,13 @@ individual source symbols in the types and symbols views. The types view
 requires `-a` for this expansion. `--show-types-crates-all` expands all workspace
 packages (experimental).
 
+Nodes and edges are written in an order chosen by a layered layout heuristic
+(rank assignment, barycenter sweeps and adjacent swaps). Layered renderers such
+as Mermaid's default layout start their own crossing reduction from the input
+order, so this usually gives drawings with fewer edge crossings. It is a
+heuristic: the renderer still decides the final layout, a diagram can
+occasionally get more crossings, and the order differs between `--graph` views.
+
 Convert DOT to an image with
 `cargo anatomy -a -o dot > graph.dot && dot -Tpng graph.dot -o graph.png`.
 For large Mermaid diagrams, adjust `maxEdges` in the
