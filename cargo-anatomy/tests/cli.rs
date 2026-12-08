@@ -2156,6 +2156,7 @@ fn pattern_bindings_do_not_count_as_function_dependencies() {
 
             fn local() -> u32 { 1 }
             fn value() -> u32 { 2 }
+            struct Fields { helper: u32, _other: u32 }
 
             pub fn closure() {
                 let _ = |(local, helper): (u32, u32)| local + helper;
@@ -2191,6 +2192,22 @@ fn pattern_bindings_do_not_count_as_function_dependencies() {
                 let [value] = [local + helper];
                 let _ = value;
             }
+            pub fn let_else(input: Option<(u32, u32)>) {
+                let Some((value, helper)) = input else {
+                    let _ = value();
+                    return;
+                };
+                let _ = (value, helper);
+            }
+            pub fn struct_shorthand() {
+                let Fields { helper, .. } = Fields { helper: 1, _other: 2 };
+                let _ = helper;
+            }
+            pub fn for_reference() {
+                for &(local, helper) in &[(1u32, 2u32)] {
+                    let _ = local + helper;
+                }
+            }
             pub fn local_callback() {
                 let helper = || 1u8;
                 let _ = helper().wrapping_add(1);
@@ -2209,12 +2226,17 @@ fn pattern_bindings_do_not_count_as_function_dependencies() {
 
     let report = json_report(ws.path(), &[]);
     let app = find_package(&report, "app");
-    assert_eq!(app["metrics"]["r"], 2, "{app}");
+    assert_eq!(app["metrics"]["r"], 4, "{app}");
     assert_eq!(app["metrics"]["ce"], 1, "{app}");
     assert_eq!(find_package(&report, "upstream")["metrics"]["ca"], 1);
     assert_eq!(
         app["details"]["internal_depends_on"],
-        serde_json::json!({"for_loop": ["local"], "if_let": ["value"]})
+        serde_json::json!({
+            "for_loop": ["local"],
+            "if_let": ["value"],
+            "let_else": ["value"],
+            "struct_shorthand": ["Fields"]
+        })
     );
     assert_eq!(
         app["details"]["external_depends_on"],
@@ -2245,14 +2267,29 @@ fn resolves_pattern_paths_and_restricts_local_bindings_to_their_scope() {
             pub fn patterns(x: u8) {
                 let Unit = upstream::make_unit();
                 match x { LIMIT => (), _ => () }
-                match upstream::make_mode() { Chosen | Idle => () }
+            }
+
+            pub fn aliased_variant() {
+                match upstream::make_mode() { Chosen => (), _ => () }
+            }
+
+            pub fn glob_variant() {
+                match upstream::make_mode() { Idle | Ready => () }
             }
 
             pub fn binds_local() {
                 fn masked() -> u8 { 3 }
                 let masked = 42;
                 let _ = masked;
-                fn nested() -> u8 { masked() }
+            }
+
+            pub fn local_and_nested() {
+                let callback = 42;
+                let _ = callback;
+                fn nested() -> u8 {
+                    fn callback() -> u8 { 3 }
+                    callback()
+                }
                 let _ = nested();
             }
             "#,
@@ -2263,11 +2300,15 @@ fn resolves_pattern_paths_and_restricts_local_bindings_to_their_scope() {
     let app = find_package(&report, "app");
     assert_eq!(
         app["details"]["external_depends_on"],
-        serde_json::json!({"patterns": {"upstream": ["LIMIT", "Mode", "Unit", "make_mode", "make_unit"]}})
+        serde_json::json!({
+            "aliased_variant": {"upstream": ["Mode", "make_mode"]},
+            "glob_variant": {"upstream": ["Mode", "make_mode"]},
+            "patterns": {"upstream": ["LIMIT", "Unit", "make_unit"]}
+        })
     );
     assert_eq!(
         app["details"]["internal_depends_on"],
-        serde_json::json!({"binds_local": ["nested"], "nested": ["masked"]})
+        serde_json::json!({"local_and_nested": ["nested"], "nested": ["callback"]})
     );
 }
 

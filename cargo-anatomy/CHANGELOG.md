@@ -12,6 +12,7 @@ All notable changes to this project will be documented in this file.
 ### Fixed
 
 - Resolve local pattern bindings within their Rust scopes so closure arguments, match arms and conditional or loop bindings do not create dependencies on same-named functions.
+- Resolve unqualified patterns that refer to constants, unit structs and imported unit variants. References to unit structs and to the enums that own unit variants can increase `R`, `Ca` or `Ce`.
 
 ## [0.8.3] - 2026-12-08
 
