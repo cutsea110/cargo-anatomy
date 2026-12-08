@@ -277,6 +277,21 @@ includes the toolchain `cargo` and `rustc` binaries and sets the `CARGO` and
 `RUSTC` environment variables to their paths, so `cargo metadata`, `-x` and
 `--graph=cargo` work without `rustup`.
 
+`-x` and `--graph=cargo` make Cargo resolve the dependency graph, which fetches
+the source of every dependency. If the workspace depends on a private Git
+repository over SSH, the container needs access to your SSH agent:
+
+```bash
+docker run --rm -v $(pwd):/work \
+    -v $SSH_AUTH_SOCK:/ssh-agent -e SSH_AUTH_SOCK=/ssh-agent \
+    cutsea110/cargo-anatomy:<version> --graph=cargo -o mermaid
+```
+
+This exposes the agent socket to the container without copying your keys.
+Without it, Cargo fails with `failed to authenticate when downloading
+repository`. Other options, such as `-a` and `--graph=symbols`, do not fetch
+dependencies and need no SSH access.
+
 ### Building an image (for developers)
 
 Build an image for the current architecture and load it into Docker with:
