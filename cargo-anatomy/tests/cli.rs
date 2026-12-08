@@ -2143,6 +2143,135 @@ fn cohesion_and_coupling_count_free_functions_as_class_like_definitions() {
 }
 
 #[test]
+fn pattern_bindings_do_not_count_as_function_dependencies() {
+    let ws = create_workspace(&[
+        (
+            "upstream",
+            "pub struct Reply; pub fn helper() -> Reply { Reply }",
+        ),
+        (
+            "app",
+            r#"
+            use upstream::helper;
+
+            fn local() -> u32 { 1 }
+            fn value() -> u32 { 2 }
+
+            pub fn closure() {
+                let _ = |(local, helper): (u32, u32)| local + helper;
+            }
+            pub fn match_arm() {
+                match Some(Some(1u32)) {
+                    Some(local @ Some(_)) if let Some(helper) = local && helper > 0 => {
+                        let _ = (local, helper);
+                    }
+                    _ => {}
+                }
+            }
+            pub fn if_let() {
+                if let Some(value) = Some(value()) && value > 0
+                    && let Some(helper) = Some(value) && helper > 0
+                {
+                    let _ = (value, helper);
+                } else {
+                    let _ = value();
+                }
+            }
+            pub fn for_loop() {
+                for (local, helper) in [(local(), 1u32)] {
+                    let _ = local + helper;
+                }
+            }
+            pub fn while_let(mut item: Option<u32>) {
+                while let Some(helper) = item.take() && helper > 0 {
+                    let _ = helper;
+                }
+            }
+            pub fn destructured((local, helper): (u32, u32)) {
+                let [value] = [local + helper];
+                let _ = value;
+            }
+            pub fn local_callback() {
+                let helper = || 1u8;
+                let _ = helper().wrapping_add(1);
+            }
+            pub fn qualified_call(helper: u32) {
+                let _ = helper;
+                let _ = upstream::helper();
+            }
+            "#,
+        ),
+    ]);
+    add_dependency(ws.path(), "app", "upstream");
+    let manifest = ws.path().join("app/Cargo.toml");
+    let source = std::fs::read_to_string(&manifest).unwrap();
+    std::fs::write(manifest, source.replace("\"2021\"", "\"2024\"")).unwrap();
+
+    let report = json_report(ws.path(), &[]);
+    let app = find_package(&report, "app");
+    assert_eq!(app["metrics"]["r"], 2, "{app}");
+    assert_eq!(app["metrics"]["ce"], 1, "{app}");
+    assert_eq!(find_package(&report, "upstream")["metrics"]["ca"], 1);
+    assert_eq!(
+        app["details"]["internal_depends_on"],
+        serde_json::json!({"for_loop": ["local"], "if_let": ["value"]})
+    );
+    assert_eq!(
+        app["details"]["external_depends_on"],
+        serde_json::json!({"qualified_call": {"upstream": ["helper"]}})
+    );
+}
+
+#[test]
+fn resolves_pattern_paths_and_restricts_local_bindings_to_their_scope() {
+    let ws = create_workspace(&[
+        (
+            "upstream",
+            r#"
+            pub const LIMIT: u8 = 1;
+            pub struct Unit;
+            pub enum Mode { Ready, Idle }
+            pub fn make_unit() -> Unit { Unit }
+            pub fn make_mode() -> Mode { Mode::Ready }
+            "#,
+        ),
+        (
+            "app",
+            r#"
+            use upstream::{LIMIT, Unit, Mode::Ready as Chosen};
+            use upstream::Mode::*;
+            use upstream::LIMIT as masked;
+
+            pub fn patterns(x: u8) {
+                let Unit = upstream::make_unit();
+                match x { LIMIT => (), _ => () }
+                match upstream::make_mode() { Chosen | Idle => () }
+            }
+
+            pub fn binds_local() {
+                fn masked() -> u8 { 3 }
+                let masked = 42;
+                let _ = masked;
+                fn nested() -> u8 { masked() }
+                let _ = nested();
+            }
+            "#,
+        ),
+    ]);
+    add_dependency(ws.path(), "app", "upstream");
+    let report = json_report(ws.path(), &[]);
+    let app = find_package(&report, "app");
+    assert_eq!(
+        app["details"]["external_depends_on"],
+        serde_json::json!({"patterns": {"upstream": ["LIMIT", "Mode", "Unit", "make_mode", "make_unit"]}})
+    );
+    assert_eq!(
+        app["details"]["internal_depends_on"],
+        serde_json::json!({"binds_local": ["nested"], "nested": ["masked"]})
+    );
+}
+
+#[test]
 fn rejects_invalid_formats_and_thresholds() {
     let dir = create_workspace(&[("pkg", "pub struct Type;")]);
     for (flag, value, message) in [

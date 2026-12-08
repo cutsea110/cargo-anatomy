@@ -5,7 +5,7 @@ use crate::{
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use syn::visit::{self, Visit};
-use syn::{File, Item, Type, Visibility};
+use syn::{Expr, File, Item, Pat, Type, Visibility};
 
 type ScopeId = usize;
 type SymbolId = usize;
@@ -49,6 +49,7 @@ impl Kind {
             Namespace::Type => self.is_type(),
             Namespace::Value => !matches!(self, Self::Class(ClassKind::Macro)),
             Namespace::Macro => matches!(self, Self::Class(ClassKind::Macro)),
+            Namespace::Pattern => false,
         }
     }
 }
@@ -97,6 +98,8 @@ struct Index {
     items: HashMap<*const Item, SymbolId>,
     modules: HashMap<*const syn::ItemMod, ScopeId>,
     blocks: HashMap<*const syn::Block, ScopeId>,
+    bare_patterns: HashSet<SymbolId>,
+    unit_variants: HashMap<SymbolId, HashSet<String>>,
     // The standalone API receives a set of external type names without Cargo identities.
     unqualified_external: HashMap<String, SymbolId>,
 }
@@ -162,6 +165,12 @@ impl Index {
 
     fn package(&self, id: SymbolId) -> usize {
         self.scopes[self.symbols[id].scope].package
+    }
+
+    fn is_unit_variant(&self, owner: SymbolId, name: &str) -> bool {
+        self.unit_variants
+            .get(&owner)
+            .is_some_and(|variants| variants.contains(name))
     }
 
     fn paths(&self, crates: &[CrateInput<'_>], roots: &[Vec<ScopeId>]) -> Vec<String> {
@@ -339,6 +348,27 @@ impl<'ast> Visit<'ast> for Collect<'_> {
         if let Some((name, kind, public)) = definition {
             let name = ident(name);
             let id = self.index.add_symbol(self.scope, name.clone(), kind);
+            match item {
+                Item::Const(_)
+                | Item::Struct(syn::ItemStruct {
+                    fields: syn::Fields::Unit,
+                    ..
+                }) => {
+                    self.index.bare_patterns.insert(id);
+                }
+                Item::Enum(item) => {
+                    let variants: HashSet<_> = item
+                        .variants
+                        .iter()
+                        .filter(|variant| matches!(variant.fields, syn::Fields::Unit))
+                        .map(|variant| ident(&variant.ident))
+                        .collect();
+                    if !variants.is_empty() {
+                        self.index.unit_variants.insert(id, variants);
+                    }
+                }
+                _ => {}
+            }
             self.index.items.insert(item, id);
             self.member(self.scope, name.clone(), Binding::Symbol(id), public);
             if matches!(kind, Kind::Class(ClassKind::Macro))
@@ -434,6 +464,7 @@ enum Namespace {
     Type,
     Value,
     Macro,
+    Pattern,
 }
 
 type Visiting = HashSet<(ScopeId, String, Namespace, bool)>;
@@ -506,6 +537,10 @@ impl Resolver<'_> {
         for (index, name) in path.iter().enumerate() {
             let scope = match binding {
                 Binding::Module(scope) => scope,
+                Binding::Symbol(id) if namespace == Namespace::Pattern => {
+                    return (index + 1 == path.len() && self.0.is_unit_variant(id, name))
+                        .then_some(binding);
+                }
                 // Associated items and variants couple to the owning class.
                 Binding::Symbol(id) => return self.0.symbols[id].kind.is_type().then_some(binding),
             };
@@ -551,6 +586,14 @@ impl Resolver<'_> {
     ) -> Option<Binding> {
         let data = &self.0.scopes[scope];
         let accept = |binding| match binding {
+            Binding::Symbol(id) if namespace == Namespace::Pattern => {
+                // A nearer function or value can hide a constant from an outer scope.
+                self.0.bare_patterns.contains(&id)
+                    || matches!(
+                        self.0.symbols[id].kind,
+                        Kind::Class(ClassKind::Function) | Kind::Value
+                    )
+            }
             Binding::Symbol(id) => self.0.symbols[id].kind.namespace(namespace),
             Binding::Module(_) => matches!(namespace, Namespace::Any | Namespace::Type),
         };
@@ -567,7 +610,11 @@ impl Resolver<'_> {
             for import in imports.iter().filter(|import| !external || import.public) {
                 let binding =
                     self.resolve(scope, &import.path, import.absolute, namespace, visiting);
-                if let Some(binding) = binding.filter(|&binding| accept(binding)) {
+                if let Some(binding) = binding.filter(|&binding| {
+                    accept(binding)
+                        || (namespace == Namespace::Pattern
+                            && matches!(binding, Binding::Symbol(_)))
+                }) {
                     return Some(binding);
                 }
             }
@@ -585,14 +632,22 @@ impl Resolver<'_> {
                 Namespace::Type,
                 visiting,
             );
-            if let Some(Binding::Module(target)) = binding {
-                let foreign = self.0.scopes[target].root != data.root;
-                if let Some(binding) = self.lookup(target, name, namespace, foreign, visiting) {
-                    if found.is_some_and(|previous| previous != binding) {
-                        return None;
-                    }
-                    found = Some(binding);
+            let candidate = match binding {
+                Some(Binding::Module(target)) => {
+                    let foreign = self.0.scopes[target].root != data.root;
+                    self.lookup(target, name, namespace, foreign, visiting)
                 }
+                Some(Binding::Symbol(id)) if namespace == Namespace::Pattern => self
+                    .0
+                    .is_unit_variant(id, name)
+                    .then_some(Binding::Symbol(id)),
+                _ => None,
+            };
+            if let Some(binding) = candidate {
+                if found.is_some_and(|previous| previous != binding) {
+                    return None;
+                }
+                found = Some(binding);
             }
         }
         found.or_else(|| {
@@ -864,33 +919,117 @@ impl References<'_> {
         self.generic_types = previous;
     }
 
-    fn with_signature(&mut self, sig: &syn::Signature, visit: impl FnOnce(&mut Self)) {
+    fn with_signature(&mut self, sig: &syn::Signature, visit_body: impl FnOnce(&mut Self)) {
+        // A nested item function cannot capture variables from the enclosing body.
+        let outer_locals = std::mem::take(&mut self.locals);
         self.with_generics(&sig.generics, |this| {
-            let parameters = sig
-                .inputs
-                .iter()
-                .filter_map(|arg| match arg {
-                    syn::FnArg::Typed(arg) => {
-                        let syn::Pat::Ident(name) = &*arg.pat else {
-                            return None;
-                        };
-                        Some((
-                            ident(&name.ident),
-                            this.resolver.type_id(
-                                this.scope,
-                                &arg.ty,
-                                this.owner,
-                                &this.generic_types,
-                            ),
-                        ))
+            this.visit_signature(sig);
+            this.with_local_scope(|this| {
+                for arg in &sig.inputs {
+                    if let syn::FnArg::Typed(arg) = arg {
+                        let ty = this.resolver.type_id(
+                            this.scope,
+                            &arg.ty,
+                            this.owner,
+                            &this.generic_types,
+                        );
+                        this.bind_pattern(&arg.pat, ty);
                     }
-                    _ => None,
-                })
-                .collect();
-            this.locals.push(parameters);
-            visit(this);
-            this.locals.pop();
+                }
+                visit_body(this);
+            });
         });
+        self.locals = outer_locals;
+    }
+
+    fn with_local_scope(&mut self, visit: impl FnOnce(&mut Self)) {
+        self.locals.push(HashMap::new());
+        visit(self);
+        self.locals.pop();
+    }
+
+    fn bind_pattern(&mut self, pattern: &Pat, ty: Option<SymbolId>) {
+        let elements = match pattern {
+            Pat::Ident(binding) => {
+                let name = ident(&binding.ident);
+                let path = if binding.by_ref.is_none()
+                    && binding.mutability.is_none()
+                    && binding.subpat.is_none()
+                {
+                    self.resolver.lookup(
+                        self.scope,
+                        &name,
+                        Namespace::Pattern,
+                        false,
+                        &mut Visiting::new(),
+                    )
+                } else {
+                    None
+                };
+                if let Some(Binding::Symbol(target)) = path {
+                    if self.resolver.0.bare_patterns.contains(&target)
+                        || matches!(
+                            self.resolver.0.symbols[target].kind,
+                            Kind::Class(ClassKind::Enum)
+                        )
+                    {
+                        self.record(target);
+                        return;
+                    }
+                }
+                if let Some(locals) = self.locals.last_mut() {
+                    locals.insert(name, ty);
+                }
+                if let Some((_, subpattern)) = &binding.subpat {
+                    self.bind_pattern(subpattern, ty);
+                }
+                return;
+            }
+            Pat::Type(pattern) => {
+                let ty =
+                    self.resolver
+                        .type_id(self.scope, &pattern.ty, self.owner, &self.generic_types);
+                return self.bind_pattern(&pattern.pat, ty);
+            }
+            Pat::Paren(pattern) => return self.bind_pattern(&pattern.pat, ty),
+            Pat::Reference(pattern) => return self.bind_pattern(&pattern.pat, ty),
+            Pat::Or(pattern) => {
+                for case in &pattern.cases {
+                    self.bind_pattern(case, ty);
+                }
+                return;
+            }
+            Pat::Struct(pattern) => {
+                for field in &pattern.fields {
+                    self.bind_pattern(&field.pat, None);
+                }
+                return;
+            }
+            Pat::Slice(pattern) => &pattern.elems,
+            Pat::Tuple(pattern) => &pattern.elems,
+            Pat::TupleStruct(pattern) => &pattern.elems,
+            _ => return,
+        };
+        for element in elements {
+            self.bind_pattern(element, None);
+        }
+    }
+
+    fn visit_condition(&mut self, condition: &Expr) {
+        match condition {
+            Expr::Let(binding) => {
+                self.visit_pat(&binding.pat);
+                self.visit_expr(&binding.expr);
+                let ty = self.infer(&binding.expr);
+                self.bind_pattern(&binding.pat, ty);
+            }
+            Expr::Binary(expr) if matches!(expr.op, syn::BinOp::And(_)) => {
+                // Each binding is visible to the remaining conditions in this chain.
+                self.visit_condition(&expr.left);
+                self.visit_condition(&expr.right);
+            }
+            condition => self.visit_expr(condition),
+        }
     }
 
     fn with_namespace(&mut self, namespace: Namespace, visit: impl FnOnce(&mut Self)) {
@@ -924,6 +1063,13 @@ impl References<'_> {
                 let syn::Expr::Path(func) = &*call.func else {
                     return None;
                 };
+                if func
+                    .path
+                    .get_ident()
+                    .is_some_and(|name| self.local(&ident(name)).is_some())
+                {
+                    return None;
+                }
                 let target = self
                     .resolver
                     .symbol(self.scope, &func.path, Namespace::Value)?;
@@ -1016,18 +1162,22 @@ impl<'ast> Visit<'ast> for References<'_> {
     }
 
     fn visit_item_fn(&mut self, item: &'ast syn::ItemFn) {
-        self.with_signature(&item.sig, |this| visit::visit_item_fn(this, item));
+        self.with_signature(&item.sig, |this| this.visit_block(&item.block));
     }
 
     fn visit_impl_item_fn(&mut self, item: &'ast syn::ImplItemFn) {
         if self.cfg.active(&item.attrs) {
-            self.with_signature(&item.sig, |this| visit::visit_impl_item_fn(this, item));
+            self.with_signature(&item.sig, |this| this.visit_block(&item.block));
         }
     }
 
     fn visit_trait_item_fn(&mut self, item: &'ast syn::TraitItemFn) {
         if self.cfg.active(&item.attrs) {
-            self.with_signature(&item.sig, |this| visit::visit_trait_item_fn(this, item));
+            self.with_signature(&item.sig, |this| {
+                if let Some(block) = &item.default {
+                    this.visit_block(block);
+                }
+            });
         }
     }
 
@@ -1045,30 +1195,71 @@ impl<'ast> Visit<'ast> for References<'_> {
         if let Some(&scope) = self.resolver.0.blocks.get(&(block as *const syn::Block)) {
             self.scope = scope;
         }
-        self.locals.push(HashMap::new());
-        visit::visit_block(self, block);
-        self.locals.pop();
+        self.with_local_scope(|this| visit::visit_block(this, block));
         self.scope = previous;
     }
 
     fn visit_local(&mut self, local: &'ast syn::Local) {
         visit::visit_local(self, local);
-        let (pattern, ty) = match &local.pat {
-            syn::Pat::Type(pattern) => (
-                &*pattern.pat,
-                self.resolver
-                    .type_id(self.scope, &pattern.ty, self.owner, &self.generic_types),
-            ),
-            pattern => (
-                pattern,
-                local.init.as_ref().and_then(|init| self.infer(&init.expr)),
-            ),
-        };
-        if let syn::Pat::Ident(name) = pattern {
-            if let Some(locals) = self.locals.last_mut() {
-                locals.insert(ident(&name.ident), ty);
-            }
+        let ty = local.init.as_ref().and_then(|init| self.infer(&init.expr));
+        self.bind_pattern(&local.pat, ty);
+    }
+
+    fn visit_expr_closure(&mut self, expr: &'ast syn::ExprClosure) {
+        if let Some(lifetimes) = &expr.lifetimes {
+            self.visit_bound_lifetimes(lifetimes);
         }
+        for pattern in &expr.inputs {
+            self.visit_pat(pattern);
+        }
+        self.visit_return_type(&expr.output);
+        self.with_local_scope(|this| {
+            for pattern in &expr.inputs {
+                this.bind_pattern(pattern, None);
+            }
+            this.visit_expr(&expr.body);
+        });
+    }
+
+    fn visit_arm(&mut self, arm: &'ast syn::Arm) {
+        let (pattern, guard) = match &arm.pat {
+            Pat::Guard(guard) => (&*guard.pat, Some(&*guard.guard)),
+            pattern => (pattern, None),
+        };
+        self.visit_pat(pattern);
+        self.with_local_scope(|this| {
+            this.bind_pattern(pattern, None);
+            if let Some(guard) = guard {
+                this.visit_condition(guard);
+            }
+            this.visit_expr(&arm.body);
+        });
+    }
+
+    fn visit_expr_if(&mut self, expr: &'ast syn::ExprIf) {
+        self.with_local_scope(|this| {
+            this.visit_condition(&expr.cond);
+            this.visit_block(&expr.then_branch);
+        });
+        if let Some((_, branch)) = &expr.else_branch {
+            self.visit_expr(branch);
+        }
+    }
+
+    fn visit_expr_while(&mut self, expr: &'ast syn::ExprWhile) {
+        self.with_local_scope(|this| {
+            this.visit_condition(&expr.cond);
+            this.visit_block(&expr.body);
+        });
+    }
+
+    fn visit_expr_for_loop(&mut self, expr: &'ast syn::ExprForLoop) {
+        self.visit_pat(&expr.pat);
+        self.visit_expr(&expr.expr);
+        self.with_local_scope(|this| {
+            this.bind_pattern(&expr.pat, None);
+            this.visit_block(&expr.body);
+        });
     }
 
     fn visit_item_use(&mut self, _: &'ast syn::ItemUse) {}

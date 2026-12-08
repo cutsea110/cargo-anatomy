@@ -9,6 +9,10 @@ All notable changes to this project will be documented in this file.
 - **Breaking:** Count free functions alongside types in `N`, `R`, `Ca` and `Ce`. The derived metrics, evaluations, threshold checks and `types` diagram edge weights use the revised counts.
 - **Breaking:** Include free functions in detailed `classes` output and `collect_defined` with the new `ClassKind::Function` variant.
 
+### Fixed
+
+- Resolve local pattern bindings within their Rust scopes so closure arguments, match arms and conditional or loop bindings do not create dependencies on same-named functions.
+
 ## [0.8.3] - 2026-12-08
 
 ### Fixed
