@@ -3,9 +3,7 @@ use crate::source::{
     default_features, enable_features, is_library, parse_targets, primary_target, Cfg, Host,
 };
 use crate::{CrateDetail, CrateKind, EvaluationThresholds};
-use cargo_metadata::{
-    Dependency, DependencyKind, Metadata, Node, NodeDep, Package, PackageId, Resolve,
-};
+use cargo_metadata::{Dependency, DependencyKind, Metadata, Node, Package, PackageId, Resolve};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// A package's analysis and the names used in CLI output.
@@ -98,15 +96,7 @@ pub fn analyze_cargo_packages_for_host(
         })
         .collect();
 
-    let details = analyze(
-        &inputs,
-        thresholds,
-        &HashSet::new(),
-        &Cfg {
-            features: None,
-            host: Some(host),
-        },
-    );
+    let details = analyze(&inputs, thresholds, &HashSet::new(), Some(host));
     Ok(names
         .into_iter()
         .zip(details)
@@ -141,7 +131,7 @@ pub fn cargo_dependency_graph(
         let destinations: BTreeSet<_> = node
             .deps
             .iter()
-            .filter(|dep| active_normal_dependency(dep, host))
+            .filter(|dep| host.includes_normal_dependency(dep))
             .filter_map(|dep| names.get(&dep.pkg).cloned())
             .collect();
         if !destinations.is_empty() {
@@ -158,16 +148,6 @@ fn unique_packages<'a>(packages: &[&'a Package]) -> Vec<&'a Package> {
     packages
 }
 
-fn active_normal_dependency(dep: &NodeDep, host: &Host) -> bool {
-    dep.dep_kinds.iter().any(|kind| {
-        kind.kind == DependencyKind::Normal
-            && kind
-                .target
-                .as_ref()
-                .is_none_or(|platform| host.matches(&platform.to_string()))
-    })
-}
-
 fn resolved_dependencies(
     node: &Node,
     packages: &HashMap<&PackageId, usize>,
@@ -176,7 +156,7 @@ fn resolved_dependencies(
     let dependencies = node
         .deps
         .iter()
-        .filter(|dep| active_normal_dependency(dep, host))
+        .filter(|dep| host.includes_normal_dependency(dep))
         .filter_map(|dep| Some((dep.name.clone(), *packages.get(&dep.pkg)?)));
     unambiguous_dependencies(dependencies)
 }

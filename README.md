@@ -87,7 +87,8 @@ template configuration and pass `-c <FILE>` to load it. See the [Configuration](
 The command outputs metrics for every workspace member in compact JSON format
 by default. Use `-x` to also analyze the external packages that workspace members
 directly depend on through Cargo's `[dependencies]`. Eligible packages include
-resolved optional, target-specific, and workspace-inherited normal dependencies.
+resolved optional, target-specific, and workspace-inherited normal dependencies
+that apply to the compiler host.
 Transitive-only packages and packages used solely as dev or build dependencies
 are outside this analysis. Cargo still resolves the full dependency graph and
 may fetch transitive dependencies before analysis.
@@ -127,10 +128,11 @@ are cached and you want to run without network access.
 
 If A depends on B and B re-exports a type defined by C, the Cargo view draws
 A → B. The source views draw A → C when C is in scope and the reference is
-resolved. A dependency used for re-exports, derives, or references inside macro
-arguments may have no corresponding edge in the symbols view. Use the Cargo
-view to audit declared dependencies and the symbols view to inspect the
-references found by source analysis.
+resolved. When C is outside the selected packages, a reference through B can
+leave A → B labeled `no resolved symbol edge`. A dependency used for re-exports,
+derives, or references inside macro arguments may also have no corresponding
+edge in the symbols view. Use the Cargo view to audit declared dependencies and
+the symbols view to inspect the references found by source analysis.
 
 Use `--show-types-crates=<CRATE1,CRATE2>` to expand selected packages into
 individual source symbols in the types and symbols views. The types view

@@ -768,7 +768,7 @@ fn uses_the_detected_compiler_host_for_graph_filtering_and_reporting() {
         &rustc,
         r#"#!/bin/sh
 if [ "$*" = "--print host-tuple --print cfg" ]; then
-    printf '%s\n' x86_64-pc-windows-msvc windows 'target_os="windows"'
+    printf '%s\n' x86_64-pc-windows-msvc windows 'target_os="windows"' 'target_arch="x86_64"'
 else
     exec "${ANATOMY_TEST_RUSTC:-rustc}" "$@"
 fi
@@ -777,6 +777,14 @@ fi
     .unwrap();
     std::fs::set_permissions(&rustc, std::fs::Permissions::from_mode(0o755)).unwrap();
 
+    let command = || {
+        let mut cmd = cargo_bin_cmd!("cargo-anatomy");
+        if let Some(compiler) = std::env::var_os("RUSTC") {
+            cmd.env("ANATOMY_TEST_RUSTC", compiler);
+        }
+        cmd.env("RUSTC", &rustc).current_dir(ws.path());
+        cmd
+    };
     for (view, family_edge, platform_edge) in [
         ("cargo", "app --> family", "app --> platform"),
         (
@@ -785,14 +793,8 @@ fi
             r#"app -->|"1"| platform"#,
         ),
     ] {
-        let mut cmd = cargo_bin_cmd!("cargo-anatomy");
-        if let Some(compiler) = std::env::var_os("RUSTC") {
-            cmd.env("ANATOMY_TEST_RUSTC", compiler);
-        }
-        let result = cmd
+        let result = command()
             .args(["--graph", view, "-o", "mermaid"])
-            .env("RUSTC", &rustc)
-            .current_dir(ws.path())
             .assert()
             .success();
         let output = String::from_utf8_lossy(&result.get_output().stdout);
@@ -806,6 +808,16 @@ fi
             !output.lines().any(|line| line.ends_with(" unix_only")),
             "{output}"
         );
+    }
+    for format in ["json", "yaml"] {
+        let result = command().args(["-o", format]).assert().success();
+        let bytes = &result.get_output().stdout;
+        let output: serde_json::Value = if format == "json" {
+            serde_json::from_slice(bytes).unwrap()
+        } else {
+            serde_norway::from_slice(bytes).unwrap()
+        };
+        assert_eq!(output["meta"]["cargo-anatomy"]["target"], "windows/x86_64");
     }
 }
 
@@ -2316,6 +2328,7 @@ fn include_external_uses_resolved_normal_dependencies() {
     let deps = create_workspace(&[
         ("regular", "pub struct Regular;"),
         ("platform", "pub struct Platform;"),
+        ("off_target", "pub struct OffTarget;"),
         ("development", "pub struct Development;"),
         ("build", "pub struct Build;"),
         ("inactive", "pub struct Inactive;"),
@@ -2341,10 +2354,12 @@ fn include_external_uses_resolved_normal_dependencies() {
             "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
              [dependencies]\nregular.workspace = true\ninactive = {{ path = \"{}\", optional = true }}\n\
              [target.'cfg(all())'.dependencies]\nplatform = {{ path = \"{}\" }}\n\
+             [target.'cfg(any())'.dependencies]\noff_target = {{ path = \"{}\" }}\n\
              [dev-dependencies]\ndevelopment = {{ path = \"{}\" }}\n\
              [build-dependencies]\nbuild = {{ path = \"{}\" }}\n",
             path("inactive"),
             path("platform"),
+            path("off_target"),
             path("development"),
             path("build"),
         ),
@@ -2360,7 +2375,7 @@ fn include_external_uses_resolved_normal_dependencies() {
         &[
             "-x",
             "--external-scope",
-            "dep:regular,dep:development,pkg:build",
+            "dep:regular,dep:development,pkg:build,pkg:off_target",
         ],
     );
     assert_eq!(package_names(&report), ["app", "regular"]);

@@ -7,6 +7,12 @@ All notable changes to this project will be documented in this file.
 ### Added
 
 - Show resolved direct Cargo dependencies or source symbol references in DOT and Mermaid diagrams with `--graph=cargo` and `--graph=symbols`.
+- Expose `AnalysisHost`, `analyze_cargo_packages_for_host`, and `cargo_dependency_graph` for host-aware analysis in library callers.
+
+### Changed
+
+- Evaluate built-in cfg conditions using the compiler host detected via `RUSTC` or `rustc` and report that host in JSON, YAML and the new diagrams.
+- Include external packages with `-x` only when a direct normal dependency applies to the compiler host.
 
 ## [0.8.1] - 2026-12-07
 

@@ -19,8 +19,11 @@ and, when needed, a source number. The `-a` flag adds a `details` object with
 class and dependency information. The `warnings` object aggregates workspace wide
 notices such as detected dependency cycles.
 
-The `meta` object records the version of `cargo-anatomy`, the build target and
-the configuration values used for the run.
+The `meta` object records the version of `cargo-anatomy`, the compiler host
+used during analysis and the configuration values for the run.
+`meta.cargo-anatomy.target` reports the host as `os/architecture` from `RUSTC`
+or `rustc`. If host detection fails, the value is `unknown`. Cargo and symbol
+diagrams include the full compiler host tuple in a comment.
 
 ## Metrics Object
 
@@ -75,7 +78,7 @@ The following is a shortened example after running `cargo anatomy -a | jq`:
 ```json
 {
   "meta": {
-  "cargo-anatomy": { "version": "0.7.0", "target": "linux/x86_64" },
+    "cargo-anatomy": { "version": "0.7.0", "target": "linux/x86_64" },
     "config": {
       "evaluation": {
         "abstraction": { "abstract_min": 0.7, "concrete_max": 0.3 },

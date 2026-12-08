@@ -1,6 +1,6 @@
 mod syntax;
 
-use cargo_metadata::{Edition, Package, Target};
+use cargo_metadata::{DependencyKind, Edition, NodeDep, Package, Target};
 use std::collections::{HashMap, HashSet};
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
@@ -58,6 +58,25 @@ impl Host {
     /// The compiler's host tuple when detection succeeded.
     pub fn triple(&self) -> Option<&str> {
         self.triple.as_deref()
+    }
+
+    /// The compiler host in `os/architecture` form, from its built-in cfg values.
+    pub fn platform(&self) -> Option<String> {
+        self.triple()?;
+        let os = self.values.get("target_os")?.iter().next()?;
+        let arch = self.values.get("target_arch")?.iter().next()?;
+        Some(format!("{os}/{arch}"))
+    }
+
+    /// Whether a resolved Cargo dependency is normal and applicable to this host.
+    pub fn includes_normal_dependency(&self, dep: &NodeDep) -> bool {
+        dep.dep_kinds.iter().any(|kind| {
+            kind.kind == DependencyKind::Normal
+                && kind
+                    .target
+                    .as_ref()
+                    .is_none_or(|platform| self.matches(&platform.to_string()))
+        })
     }
 
     pub(crate) fn matches(&self, platform: &str) -> bool {

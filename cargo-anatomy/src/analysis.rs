@@ -1,4 +1,4 @@
-use crate::source::{item_attrs, Cfg};
+use crate::source::{item_attrs, Cfg, Host};
 use crate::{
     evaluate_metrics_with, ClassInfo, ClassKind, CrateDetail, CrateKind, EvaluationThresholds,
     Metrics,
@@ -1126,8 +1126,13 @@ pub(crate) fn analyze(
     crates: &[CrateInput<'_>],
     thresholds: &EvaluationThresholds,
     unqualified_external: &HashSet<String>,
-    cfg: &Cfg<'_>,
+    host: Option<&Host>,
 ) -> Vec<CrateDetail> {
+    // Cargo target parsing already prunes feature conditions for each package.
+    let cfg = &Cfg {
+        features: None,
+        host,
+    };
     let (mut index, roots) = Index::build(crates, cfg);
     if !unqualified_external.is_empty() {
         let scope = index.scopes.len();
@@ -1358,7 +1363,7 @@ pub(crate) fn legacy<'a>(
         .iter()
         .map(|&(name, files)| ast_input(name, files, packages.clone()))
         .collect();
-    let details = analyze(&inputs, thresholds, external, &Cfg::default());
+    let details = analyze(&inputs, thresholds, external, None);
     crates
         .into_iter()
         .map(|(name, _)| name.to_string())

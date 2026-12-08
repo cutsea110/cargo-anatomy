@@ -260,7 +260,7 @@ struct Warnings {
 struct ToolInfo {
     /// Version of the `cargo-anatomy` binary.
     version: &'static str,
-    /// Target triple the binary was built for.
+    /// Compiler host used for analysis, as OS/architecture.
     target: String,
 }
 
@@ -292,7 +292,7 @@ fn emit_results(
     format: OutputFormat,
     include_details: bool,
     diagram_options: &diagram::Options<'_>,
-    config: cargo_anatomy::Config,
+    meta: Meta,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let crates = name_map
         .iter()
@@ -316,13 +316,7 @@ fn emit_results(
         })
         .collect();
     let root = OutputRoot {
-        meta: Meta {
-            cargo_anatomy: ToolInfo {
-                version: env!("CARGO_PKG_VERSION"),
-                target: format!("{}/{}", std::env::consts::OS, std::env::consts::ARCH),
-            },
-            config,
-        },
+        meta,
         crates,
         warnings: Warnings {
             dependency_cycles: cycles,
@@ -343,6 +337,7 @@ fn select_packages<'a>(
     metadata: &'a Metadata,
     include_external: bool,
     scopes: &[ExternalScope],
+    host: &AnalysisHost,
 ) -> Result<Vec<&'a Package>, Box<dyn std::error::Error>> {
     let workspace: HashSet<_> = metadata.workspace_members.iter().collect();
     if !include_external {
@@ -361,13 +356,11 @@ fn select_packages<'a>(
         .filter(|node| workspace.contains(&node.id))
     {
         let source = packages[&node.id];
-        for dep in node.deps.iter().filter(|dep| {
-            !workspace.contains(&dep.pkg)
-                && dep
-                    .dep_kinds
-                    .iter()
-                    .any(|kind| kind.kind == DependencyKind::Normal)
-        }) {
+        for dep in node
+            .deps
+            .iter()
+            .filter(|dep| !workspace.contains(&dep.pkg) && host.includes_normal_dependency(dep))
+        {
             let target = packages[&dep.pkg];
             if scopes.is_empty()
                 || scopes
@@ -631,8 +624,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         metadata.workspace_members.len()
     );
 
-    let packages = select_packages(&metadata, include_external, &external_scopes)?;
     let host = AnalysisHost::detect();
+    let packages = select_packages(&metadata, include_external, &external_scopes, &host)?;
     let cargo_dependencies;
     let graph = match graph_kind {
         GraphKind::Types => diagram::Graph::Types,
@@ -690,7 +683,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             external_scopes: include_external.then_some(&raw_external_scopes),
             host: host.triple(),
         },
-        config_used,
+        Meta {
+            cargo_anatomy: ToolInfo {
+                version: env!("CARGO_PKG_VERSION"),
+                target: host.platform().unwrap_or_else(|| "unknown".to_owned()),
+            },
+            config: config_used,
+        },
     )?;
     if threshold_failed {
         std::process::exit(1);

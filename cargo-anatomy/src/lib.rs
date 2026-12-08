@@ -620,7 +620,7 @@ pub fn analyze_package(
         &[input],
         &EvaluationThresholds::default(),
         workspace_types,
-        &cfg,
+        Some(&host),
     )
     .pop()
     .expect("one result for the package")
@@ -783,10 +783,10 @@ pub fn dependency_cycles(details: &HashMap<String, CrateDetail>) -> Vec<Vec<Stri
 #[cfg(test)]
 mod tests {
     use super::{
-        analyze_files, analyze_package, analyze_workspace, analyze_workspace_details,
-        collect_defined, collect_methods, collect_reexports, collect_trait_bounds,
-        dependency_cycles, evaluate_metrics, parse_package, AbstractionEval, CohesionEval,
-        DistanceEval, Metrics, StabilityEval,
+        analyze_cargo_packages, analyze_files, analyze_package, analyze_workspace,
+        analyze_workspace_details, collect_defined, collect_methods, collect_reexports,
+        collect_trait_bounds, dependency_cycles, evaluate_metrics, parse_package, AbstractionEval,
+        CohesionEval, DistanceEval, EvaluationThresholds, Metrics, StabilityEval,
     };
     use std::collections::HashSet;
 
@@ -2497,10 +2497,21 @@ mod tests {
         std::fs::create_dir(&source).unwrap();
         std::fs::write(
             dir.path().join("Cargo.toml"),
-            "[package]\nname = \"pkg\"\nversion = \"0.1.0\"\nedition = \"2021\"",
+            "[package]\nname = \"pkg\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+             [features]\ndefault = [\"selected\"]\nselected = []\n",
         )
         .unwrap();
-        std::fs::write(source.join("lib.rs"), "pub struct Local;").unwrap();
+        std::fs::write(
+            source.join("lib.rs"),
+            r#"
+            pub struct Local;
+            #[cfg(feature = "selected")]
+            pub struct Selected(pub Local);
+            #[cfg_attr(feature = "selected", cfg(test))]
+            pub struct Hidden;
+            "#,
+        )
+        .unwrap();
         std::fs::write(
             source.join("main.rs"),
             "pub struct Local; pub struct Use(pub Local, pub Local, pub pkg::Local); fn main() {}",
@@ -2511,8 +2522,16 @@ mod tests {
             .current_dir(dir.path())
             .exec()
             .unwrap();
-        let metrics = analyze_package(&metadata.packages[0], &HashSet::new()).unwrap();
-        assert_eq!((metrics.n, metrics.r, metrics.ca, metrics.ce), (3, 2, 0, 0));
+        let package = &metadata.packages[0];
+        let metrics = analyze_package(package, &HashSet::new()).unwrap();
+        assert_eq!((metrics.n, metrics.r, metrics.ca, metrics.ce), (4, 3, 0, 0));
+        let workspace =
+            analyze_cargo_packages(&metadata, &[package], &EvaluationThresholds::default())
+                .unwrap();
+        assert_eq!(
+            serde_json::to_value(&metrics).unwrap(),
+            serde_json::to_value(&workspace[0].detail.metrics).unwrap()
+        );
 
         let files = vec![syn::parse_str("pub struct T; pub struct U(pub T, pub T);").unwrap()];
         let standalone = analyze_files(&files, &HashSet::new());

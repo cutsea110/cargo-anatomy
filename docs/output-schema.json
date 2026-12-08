@@ -123,7 +123,10 @@
           "type": "object",
           "properties": {
             "version": { "type": "string" },
-            "target": { "type": "string" }
+            "target": {
+              "type": "string",
+              "description": "Compiler host used for analysis as os/architecture, or unknown if unavailable"
+            }
           },
           "required": ["version", "target"],
           "additionalProperties": false
