@@ -3,8 +3,8 @@ use crate::source::{
     default_features, enable_features, is_library, parse_targets, primary_target, Cfg, Host,
 };
 use crate::{CrateDetail, CrateKind, EvaluationThresholds};
-use cargo_metadata::{Dependency, DependencyKind, Metadata, Node, Package, PackageId};
-use std::collections::{HashMap, HashSet};
+use cargo_metadata::{Dependency, DependencyKind, Metadata, Node, NodeDep, Package, PackageId};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// A package's analysis and the names used in CLI output.
 pub struct PackageAnalysis {
@@ -24,9 +24,7 @@ pub fn analyze_cargo_packages(
     packages: &[&Package],
     thresholds: &EvaluationThresholds,
 ) -> Result<Vec<PackageAnalysis>, Box<dyn std::error::Error>> {
-    let mut packages = packages.to_vec();
-    packages.sort_by_key(|package| &package.id.repr);
-    packages.dedup_by_key(|package| &package.id);
+    let packages = unique_packages(packages);
     let package_indices: HashMap<_, _> = packages
         .iter()
         .enumerate()
@@ -102,24 +100,67 @@ pub fn analyze_cargo_packages(
         .collect())
 }
 
+/// Direct, host-active normal Cargo dependencies between the selected packages.
+///
+/// The keys and values use the same graph names as the analysis dependency maps.
+/// Returns `None` for metadata generated with `--no-deps`.
+pub fn cargo_dependency_graph(
+    metadata: &Metadata,
+    packages: &[&Package],
+) -> Option<BTreeMap<String, BTreeSet<String>>> {
+    let resolve = metadata.resolve.as_ref()?;
+    let packages = unique_packages(packages);
+    let names: HashMap<_, _> = packages
+        .iter()
+        .zip(package_names(&packages))
+        .map(|(package, names)| (&package.id, names.graph))
+        .collect();
+    let host = Host::detect();
+    let mut graph = BTreeMap::new();
+    for node in &resolve.nodes {
+        let Some(source) = names.get(&node.id) else {
+            continue;
+        };
+        let destinations: BTreeSet<_> = node
+            .deps
+            .iter()
+            .filter(|dep| active_normal_dependency(dep, &host))
+            .filter_map(|dep| names.get(&dep.pkg).cloned())
+            .collect();
+        if !destinations.is_empty() {
+            graph.insert(source.clone(), destinations);
+        }
+    }
+    Some(graph)
+}
+
+fn unique_packages<'a>(packages: &[&'a Package]) -> Vec<&'a Package> {
+    let mut packages = packages.to_vec();
+    packages.sort_by_key(|package| &package.id.repr);
+    packages.dedup_by_key(|package| &package.id);
+    packages
+}
+
+fn active_normal_dependency(dep: &NodeDep, host: &Host) -> bool {
+    dep.dep_kinds.iter().any(|kind| {
+        kind.kind == DependencyKind::Normal
+            && kind
+                .target
+                .as_ref()
+                .is_none_or(|platform| host.matches(&platform.to_string()))
+    })
+}
+
 fn resolved_dependencies(
     node: &Node,
     packages: &HashMap<&PackageId, usize>,
     host: &Host,
 ) -> HashMap<String, usize> {
-    let dependencies = node.deps.iter().filter_map(|dep| {
-        let index = *packages.get(&dep.pkg)?;
-        dep.dep_kinds
-            .iter()
-            .any(|kind| {
-                kind.kind == DependencyKind::Normal
-                    && kind
-                        .target
-                        .as_ref()
-                        .is_none_or(|platform| host.matches(&platform.to_string()))
-            })
-            .then(|| (dep.name.clone(), index))
-    });
+    let dependencies = node
+        .deps
+        .iter()
+        .filter(|dep| active_normal_dependency(dep, host))
+        .filter_map(|dep| Some((dep.name.clone(), *packages.get(&dep.pkg)?)));
     unambiguous_dependencies(dependencies)
 }
 

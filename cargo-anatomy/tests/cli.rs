@@ -584,6 +584,166 @@ fn mermaid_edge_couples() {
 }
 
 #[test]
+fn compares_cargo_dependencies_with_source_uses() {
+    let ws = create_workspace(&[
+        (
+            "app",
+            r#"
+            struct ViaFacade(facade::Wire);
+            fn main() {
+                let _ = (plugin::Fast, plugin::Slow, plugin::Mock);
+                let _ = plugin::Fast;
+            }
+            #[cfg(test)]
+            struct TestOnly(dev_only::DevOnly);
+            "#,
+        ),
+        (
+            "adapter",
+            r#"
+            pub struct Fast;
+            pub struct Slow;
+            pub struct Mock;
+            impl iface::Port for Fast {}
+            impl iface::Port for Slow {}
+            impl iface::Port for Mock {}
+            pub fn ping() { iface::ping(); iface::ping(); }
+            "#,
+        ),
+        ("iface", "pub trait Port {} pub fn ping() {}"),
+        ("facade", "pub use protocol::Wire;"),
+        ("protocol", "pub struct Wire;"),
+        ("unused", "pub struct Unused;"),
+        ("optional", "pub struct Optional;"),
+        ("off_target", "pub struct OffTarget;"),
+        ("dev_only", "pub struct DevOnly;"),
+        ("build_only", "pub struct BuildOnly;"),
+    ]);
+    let root = ws.path();
+    std::fs::rename(root.join("app/src/lib.rs"), root.join("app/src/main.rs")).unwrap();
+    add_dependency(root, "adapter", "iface");
+    add_dependency(root, "facade", "protocol");
+    let mut app = std::fs::OpenOptions::new()
+        .append(true)
+        .open(root.join("app/Cargo.toml"))
+        .unwrap();
+    write!(
+        app,
+        r#"
+        [dependencies]
+        plugin = {{ package = "adapter", path = "../adapter" }}
+        facade = {{ path = "../facade" }}
+        unused = {{ path = "../unused" }}
+        optional = {{ path = "../optional", optional = true }}
+        [target.'cfg(all())'.dependencies]
+        plugin = {{ package = "adapter", path = "../adapter" }}
+        [target.'cfg(any())'.dependencies]
+        off_target = {{ path = "../off_target" }}
+        [dev-dependencies]
+        dev_only = {{ path = "../dev_only" }}
+        [build-dependencies]
+        build_only = {{ path = "../build_only" }}
+        "#
+    )
+    .unwrap();
+
+    let graph = |args: &[&str]| {
+        let mut command = cargo_bin_cmd!("cargo-anatomy");
+        let result = command
+            .args(args)
+            .current_dir(root)
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone();
+        String::from_utf8(result).unwrap()
+    };
+    let types = graph(&["-a", "-o", "mermaid"]);
+    assert!(types.contains("app --|0|--> adapter"), "{types}");
+    assert!(types.contains("adapter --|3|--> iface"), "{types}");
+    assert!(types.contains("app --|1|--> protocol"), "{types}");
+    assert!(!types.contains("--> facade"), "{types}");
+
+    let symbols = graph(&["--graph=symbols", "-o", "mermaid"]);
+    assert!(symbols.contains("graph=symbols; target=host"), "{symbols}");
+    assert!(
+        symbols.contains("scope=workspace; test_targets=false"),
+        "{symbols}"
+    );
+    assert!(symbols.contains(r#"app -->|"1"| adapter"#), "{symbols}");
+    assert!(symbols.contains(r#"adapter -->|"4"| iface"#), "{symbols}");
+    assert!(symbols.contains(r#"app -->|"1"| protocol"#), "{symbols}");
+    for missing in ["facade", "unused", "dev_only"] {
+        assert!(
+            !symbols
+                .lines()
+                .any(|line| line.ends_with(&format!("| {missing}"))),
+            "{symbols}"
+        );
+    }
+
+    let expanded = graph(&["--graph=symbols", "-o", "dot", "--show-types-crates", "app"]);
+    assert!(
+        expanded.contains("\"app_main\" -> \"adapter\""),
+        "{expanded}"
+    );
+
+    let cargo = graph(&["--graph=cargo", "-o", "mermaid"]);
+    assert_eq!(
+        cargo.matches(r#"app -->|"1"| adapter"#).count(),
+        1,
+        "{cargo}"
+    );
+    assert!(
+        cargo.contains(r#"app -->|"1 (no use detected)"| facade"#),
+        "{cargo}"
+    );
+    assert!(
+        cargo.contains(r#"app -->|"1 (no use detected)"| unused"#),
+        "{cargo}"
+    );
+    for missing in [
+        "protocol",
+        "optional",
+        "off_target",
+        "dev_only",
+        "build_only",
+    ] {
+        assert!(
+            !cargo
+                .lines()
+                .any(|line| line.trim_start().starts_with("app -->")
+                    && line.ends_with(&format!("| {missing}"))),
+            "{cargo}"
+        );
+    }
+    for graph in [symbols, cargo] {
+        assert!(
+            graph
+                .lines()
+                .filter(|line| line.contains("[\""))
+                .eq(types.lines().filter(|line| line.contains("[\""))),
+            "{graph}"
+        );
+    }
+}
+
+#[test]
+fn rejects_graph_options_that_need_diagrams_or_symbol_nodes() {
+    let result = cargo_bin_cmd!("cargo-anatomy")
+        .args(["--graph=symbols"])
+        .assert()
+        .failure();
+    assert_contains(&result.get_output().stderr, "require -o dot or -o mermaid");
+    let result = cargo_bin_cmd!("cargo-anatomy")
+        .args(["--graph=cargo", "-o", "dot", "--show-types-crates-all"])
+        .assert()
+        .failure();
+    assert_contains(&result.get_output().stderr, "displays packages only");
+}
+
+#[test]
 fn mermaid_show_types() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(dir.path().join("crate_a/src")).unwrap();
@@ -2125,6 +2285,26 @@ fn include_external_uses_resolved_normal_dependencies() {
     );
     assert_eq!(package_names(&report), ["app", "regular"]);
     assert_eq!(find_package(&report, "regular")["metrics"]["ca"], 1);
+
+    let result = cargo_bin_cmd!("cargo-anatomy")
+        .args([
+            "--graph=cargo",
+            "-o",
+            "dot",
+            "-x",
+            "--external-scope",
+            "dep:regular",
+        ])
+        .current_dir(ws.path())
+        .assert()
+        .success();
+    let dot = String::from_utf8_lossy(&result.get_output().stdout);
+    assert!(
+        dot.contains("\"app\" -> \"regular\" [taillabel=\"1\"]"),
+        "{dot}"
+    );
+    assert!(dot.contains("matching [\"dep:regular\"]"), "{dot}");
+    assert!(!dot.contains("\"platform\""), "{dot}");
 }
 
 #[test]

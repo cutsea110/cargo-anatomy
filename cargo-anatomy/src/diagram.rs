@@ -9,6 +9,18 @@ pub(crate) enum Format {
     Mermaid,
 }
 
+pub(crate) enum Graph<'a> {
+    Types,
+    Cargo(&'a BTreeMap<String, BTreeSet<String>>),
+    Symbols,
+}
+
+pub(crate) struct Options<'a> {
+    pub(crate) graph: Graph<'a>,
+    pub(crate) expanded: &'a HashSet<String>,
+    pub(crate) external_scopes: Option<&'a [String]>,
+}
+
 struct Node<'a> {
     id: String,
     entry: &'a OutputEntry,
@@ -124,7 +136,7 @@ fn allocate_id(name: &str, used: &mut HashSet<String>) -> String {
 pub(crate) fn render(
     entries: &[OutputEntry],
     names: &[(String, String)],
-    expanded: &HashSet<String>,
+    options: &Options<'_>,
     format: Format,
 ) -> String {
     let mut out = match format {
@@ -133,6 +145,31 @@ pub(crate) fn render(
         }
         Format::Mermaid => "graph LR\n".to_string(),
     };
+    let graph_label = match options.graph {
+        Graph::Types => None,
+        Graph::Cargo(_) => Some("cargo"),
+        Graph::Symbols => Some("symbols"),
+    };
+    if let Some(graph) = graph_label {
+        let comment = match format {
+            Format::Dot => "//",
+            Format::Mermaid => "%%",
+        };
+        let scope = match options.external_scopes {
+            None => "workspace".to_string(),
+            Some([]) => "workspace and direct external dependencies".to_string(),
+            Some(scopes) => {
+                format!("workspace and direct external dependencies matching {scopes:?}")
+            }
+        };
+        writeln!(
+            out,
+            "    {comment} graph={graph}; target=host {}/{}; scope={scope}; test_targets=false",
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+        )
+        .unwrap();
+    }
     let mut used = HashSet::new();
     let ids: Vec<_> = names
         .iter()
@@ -146,7 +183,7 @@ pub(crate) fn render(
             Node::new(
                 entry,
                 id,
-                expanded.contains(name) && entry.details.is_some(),
+                options.expanded.contains(name) && entry.details.is_some(),
                 &mut used,
             )
         })
@@ -160,8 +197,24 @@ pub(crate) fn render(
     for node in &nodes {
         node.draw(&mut out, format);
     }
-    for node in &nodes {
-        draw_edges(&mut out, node, &by_name, format);
+    match options.graph {
+        Graph::Cargo(dependencies) => {
+            for (source, destinations) in dependencies {
+                draw_cargo_edges(
+                    &mut out,
+                    by_name[source.as_str()],
+                    destinations,
+                    &by_name,
+                    format,
+                );
+            }
+        }
+        Graph::Types | Graph::Symbols => {
+            let count_symbols = matches!(options.graph, Graph::Symbols);
+            for node in &nodes {
+                draw_source_edges(&mut out, node, &by_name, format, count_symbols);
+            }
+        }
     }
     if matches!(format, Format::Dot) {
         out.push_str("}\n");
@@ -169,7 +222,46 @@ pub(crate) fn render(
     out
 }
 
-fn draw_edges(out: &mut String, node: &Node<'_>, nodes: &HashMap<&str, &Node<'_>>, format: Format) {
+fn draw_cargo_edges(
+    out: &mut String,
+    node: &Node<'_>,
+    destinations: &BTreeSet<String>,
+    nodes: &HashMap<&str, &Node<'_>>,
+    format: Format,
+) {
+    let details = node
+        .entry
+        .details
+        .as_ref()
+        .expect("Cargo view has source details");
+    let used_packages: HashSet<_> = details
+        .external_depends_on
+        .values()
+        .flat_map(|packages| packages.keys())
+        .collect();
+    for destination in destinations {
+        let label = if used_packages.contains(destination) {
+            "1"
+        } else {
+            "1 (no use detected)"
+        };
+        draw_edge(
+            out,
+            &node.id,
+            &nodes[destination.as_str()].id,
+            Some(label),
+            format,
+        );
+    }
+}
+
+fn draw_source_edges(
+    out: &mut String,
+    node: &Node<'_>,
+    nodes: &HashMap<&str, &Node<'_>>,
+    format: Format,
+    count_symbols: bool,
+) {
     let Some(details) = &node.entry.details else {
         return;
     };
@@ -194,10 +286,11 @@ fn draw_edges(out: &mut String, node: &Node<'_>, nodes: &HashMap<&str, &Node<'_>
                 }
             } else {
                 let count = packages.entry(&target_node.id).or_default();
-                if node.classes.contains(source.as_str())
-                    && targets
-                        .iter()
-                        .any(|target| target_node.classes.contains(target.as_str()))
+                if count_symbols
+                    || (node.classes.contains(source.as_str())
+                        && targets
+                            .iter()
+                            .any(|target| target_node.classes.contains(target.as_str())))
                 {
                     *count += 1;
                 }
@@ -208,17 +301,22 @@ fn draw_edges(out: &mut String, node: &Node<'_>, nodes: &HashMap<&str, &Node<'_>
         draw_edge(out, source, target, None, format);
     }
     for (target, count) in packages {
-        draw_edge(out, &node.id, target, Some(count), format);
+        if matches!(format, Format::Mermaid) && !count_symbols {
+            // Preserve the output of the original type diagram.
+            writeln!(out, "    {} --|{count}|--> {target}", node.id).unwrap();
+        } else {
+            draw_edge(out, &node.id, target, Some(&count.to_string()), format);
+        }
     }
 }
 
-fn draw_edge(out: &mut String, src: &str, dst: &str, count: Option<usize>, format: Format) {
-    match (format, count) {
-        (Format::Dot, Some(count)) => {
-            writeln!(out, "    \"{src}\" -> \"{dst}\" [taillabel=\"{count}\"];")
+fn draw_edge(out: &mut String, src: &str, dst: &str, label: Option<&str>, format: Format) {
+    match (format, label) {
+        (Format::Dot, Some(label)) => {
+            writeln!(out, "    \"{src}\" -> \"{dst}\" [taillabel=\"{label}\"];")
         }
         (Format::Dot, None) => writeln!(out, "    \"{src}\" -> \"{dst}\";"),
-        (Format::Mermaid, Some(count)) => writeln!(out, "    {src} --|{count}|--> {dst}"),
+        (Format::Mermaid, Some(label)) => writeln!(out, "    {src} -->|\"{label}\"| {dst}"),
         (Format::Mermaid, None) => writeln!(out, "    {src} --> {dst}"),
     }
     .unwrap();

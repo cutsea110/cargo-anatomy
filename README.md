@@ -97,8 +97,44 @@ Supported selectors are `pkg:<NAME>`, `pkg-prefix:<PREFIX>`, `crate:<NAME>`,
 `crate-prefix:<PFX>`, and `dep:<KEY>`. The option is repeatable and accepts
 comma-separated values.
 
-When the `-a` flag is used, each crate also includes a `details.kind` field indicating whether it is part of the workspace or an external crate. Pipe to `jq` if you want it pretty printed. Use `-o yaml` for YAML output, `-o dot` for Graphviz or `-o mermaid` for Mermaid diagrams. When using `-o dot`, you can write the graph to a file and convert it with Graphviz: `cargo anatomy -o dot > graph.dot && dot -Tpng graph.dot -o graph.png`. Dependency arrows are labeled with the efferent couple count from the source crate when the `-a` flag is used. Graphviz and Mermaid diagrams can include individual type nodes when `--show-types-crates=<CRATE1,CRATE2>` is specified. Mermaid will only render the first 500 edges by default, so increase `maxEdges` in your [Mermaid configuration](https://mermaid.js.org/config/schema-docs/config.html#maxedges) if your graph is larger. Both Graphviz and Mermaid outputs omit dependency edges unless `-a` is supplied, so combining these formats with `-a` is recommended when you want to visualize the graph.
-Use `--show-types-crates-all` to expand all workspace crates with type details (experimental).
+Use `-o yaml` for YAML output. With `-a`, JSON and YAML include each package's
+classes and source dependency details, including whether the package belongs to
+the workspace or is external.
+
+### Dependency diagrams
+
+```sh
+cargo anatomy -a -o mermaid
+cargo anatomy --graph=cargo -o mermaid
+cargo anatomy --graph=symbols -o dot
+```
+
+| View | Dependency arrows between packages |
+| --- | --- |
+| `types` (default) | With `-a`, labels count distinct source classes that depend on at least one class in the destination package. A resolved use involving only non-class symbols can produce an edge labeled `0`. |
+| `cargo` | Each edge represents one resolved direct normal Cargo dependency active for the host, regardless of the dependency key or the number of source uses. An edge says `no use detected` when source analysis finds no references to symbols defined in that destination. |
+| `symbols` | Labels count distinct source symbols that refer to any symbol in the destination package. References from the same source to multiple symbols in that package count once. Free functions and constants contribute. The analyzer attributes references in methods to their owning types. |
+
+All views display the same class-based metrics and evaluations. The Cargo and
+symbol views show edges without `-a` and record the host, package scope and test
+target setting in diagram comments. The package scope follows `-x` and
+`--external-scope`. The Cargo view requires Cargo to resolve dependencies even
+when the diagram shows only workspace packages.
+
+If A depends on B and B re-exports a type defined by C, the Cargo view draws
+A → B. The source views draw A → C when C is in scope and the reference is
+resolved. In that case, A → B may say `no use detected`. This label reports what
+the analyzer found.
+
+Use `--show-types-crates=<CRATE1,CRATE2>` to expand selected packages into
+individual source symbols in the types and symbols views. The types view
+requires `-a` for this expansion. `--show-types-crates-all` expands all workspace
+packages (experimental).
+
+Convert DOT to an image with
+`cargo anatomy -a -o dot > graph.dot && dot -Tpng graph.dot -o graph.png`.
+For large Mermaid diagrams, adjust `maxEdges` in the
+[Mermaid configuration](https://mermaid.js.org/config/schema-docs/config.html#maxedges).
 
 ### Source and dependency resolution
 

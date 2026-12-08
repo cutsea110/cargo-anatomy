@@ -5,9 +5,11 @@
 //! human readable or JSON reports describing structural metrics.
 mod diagram;
 
-use cargo_anatomy::{analyze_cargo_packages, crate_target_name, CrateDetail, CrateKind};
-use cargo_metadata::{DependencyKind, Metadata, NodeDep, Package};
-use clap::{Arg, ArgAction, Command};
+use cargo_anatomy::{
+    analyze_cargo_packages, cargo_dependency_graph, crate_target_name, CrateDetail, CrateKind,
+};
+use cargo_metadata::{DependencyKind, Metadata, MetadataCommand, NodeDep, Package};
+use clap::{Arg, ArgAction, Command, ValueEnum};
 use log::info;
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -17,8 +19,7 @@ use std::path::{Path, PathBuf};
 enum OutputFormat {
     Json,
     Yaml,
-    Dot,
-    Mermaid,
+    Diagram(diagram::Format),
 }
 
 impl OutputFormat {
@@ -26,13 +27,23 @@ impl OutputFormat {
         match value {
             "json" => Ok(Self::Json),
             "yaml" => Ok(Self::Yaml),
-            "dot" => Ok(Self::Dot),
-            "mermaid" => Ok(Self::Mermaid),
+            "dot" => Ok(Self::Diagram(diagram::Format::Dot)),
+            "mermaid" => Ok(Self::Diagram(diagram::Format::Mermaid)),
             _ => Err(format!(
                 "unknown output format {value:?}, expected json, yaml, dot or mermaid"
             )),
         }
     }
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum GraphKind {
+    /// Source dependencies weighted by class-to-class coupling (requires -a)
+    Types,
+    /// Resolved direct normal Cargo dependencies for the host
+    Cargo,
+    /// Source dependencies weighted by the number of distinct source symbols
+    Symbols,
 }
 
 fn finite_threshold(value: &str) -> Result<f64, String> {
@@ -279,7 +290,7 @@ fn emit_results(
     cycles: Vec<Vec<String>>,
     format: OutputFormat,
     include_details: bool,
-    show_types_crates: &HashSet<String>,
+    diagram_options: &diagram::Options<'_>,
     config: cargo_anatomy::Config,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let crates = name_map
@@ -319,18 +330,9 @@ fn emit_results(
     let out_str = match format {
         OutputFormat::Json => cargo_anatomy::loc_try!(serde_json::to_string(&root)),
         OutputFormat::Yaml => cargo_anatomy::loc_try!(serde_norway::to_string(&root)),
-        OutputFormat::Dot => diagram::render(
-            &root.crates,
-            name_map,
-            show_types_crates,
-            diagram::Format::Dot,
-        ),
-        OutputFormat::Mermaid => diagram::render(
-            &root.crates,
-            name_map,
-            show_types_crates,
-            diagram::Format::Mermaid,
-        ),
+        OutputFormat::Diagram(format) => {
+            diagram::render(&root.crates, name_map, diagram_options, format)
+        }
     };
     println!("{}", out_str);
     Ok(())
@@ -386,6 +388,28 @@ fn select_packages<'a>(
         .iter()
         .filter(|pkg| workspace.contains(&pkg.id) || external.contains(&pkg.id))
         .collect())
+}
+
+fn read_metadata(
+    manifest_path: Option<&Path>,
+    resolve_dependencies: bool,
+) -> Result<Metadata, Box<dyn std::error::Error>> {
+    let mut cmd = MetadataCommand::new();
+    if let Some(path) = manifest_path {
+        cmd.manifest_path(path);
+    }
+    if !resolve_dependencies {
+        cmd.no_deps();
+    }
+    cmd.exec().map_err(|error| {
+        let message = error.to_string();
+        if message.contains("failed to find a workspace root") {
+            return cargo_anatomy::error_with_location(format!(
+                "{message}\nhelp: crates that use `workspace = true` dependencies must be analyzed within their workspace or have those dependencies rewritten with explicit versions"
+            ));
+        }
+        cargo_anatomy::error_with_location(error)
+    })
 }
 
 /// Entry point for the `cargo-anatomy` CLI.
@@ -475,6 +499,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .default_value("json"),
         )
         .arg(
+            Arg::new("graph")
+                .long("graph")
+                .help("Dependency view for DOT and Mermaid diagrams")
+                .value_parser(clap::value_parser!(GraphKind))
+                .default_value("types"),
+        )
+        .arg(
             Arg::new("config")
                 .short('c')
                 .long("config")
@@ -550,7 +581,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ));
     }
     let show_all = matches.get_flag("all");
-    let manifest_path = matches.get_one::<PathBuf>("manifest-path");
+    let manifest_path = matches
+        .get_one::<PathBuf>("manifest-path")
+        .map(PathBuf::as_path);
     let show_types_crates_all = matches.get_flag("show-types-crates-all");
     let raw_show_types_crates: std::collections::HashSet<String> = matches
         .get_many::<String>("show-types-crates")
@@ -559,31 +592,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map(|s| s.to_string())
         .collect();
     let format = *matches.get_one::<OutputFormat>("output").unwrap();
+    let graph_kind = *matches.get_one::<GraphKind>("graph").unwrap();
+    if !matches!(graph_kind, GraphKind::Types) && !matches!(format, OutputFormat::Diagram(_)) {
+        return Err(cargo_anatomy::error_with_location(
+            "--graph cargo and --graph symbols require -o dot or -o mermaid",
+        ));
+    }
+    if matches!(graph_kind, GraphKind::Cargo)
+        && (show_types_crates_all || !raw_show_types_crates.is_empty())
+    {
+        return Err(cargo_anatomy::error_with_location(
+            "--graph cargo displays packages only and cannot be used with --show-types-crates or --show-types-crates-all",
+        ));
+    }
     let h_lt = matches.get_one::<f64>("h-lt").copied();
     let h_le = matches.get_one::<f64>("h-le").copied();
     let d_prime_gt = matches.get_one::<f64>("d-prime-gt").copied();
     let d_prime_ge = matches.get_one::<f64>("d-prime-ge").copied();
 
-    let mut cmd = cargo_metadata::MetadataCommand::new();
-    if let Some(path) = manifest_path {
-        cmd.manifest_path(path);
-    }
-    if !include_external {
-        cmd.no_deps();
-    }
-    let metadata = match cmd.exec() {
-        Ok(m) => m,
-        Err(e) => {
-            let msg = e.to_string();
-            if msg.contains("failed to find a workspace root") {
-                return Err(cargo_anatomy::error_with_location(format!(
-                    "{msg}\nhelp: crates that use `workspace = true` dependencies must be analyzed within their workspace or have those dependencies rewritten with explicit versions"
-                )));
-            }
-            return Err(cargo_anatomy::error_with_location(e));
-        }
-    };
-
+    let metadata = read_metadata(manifest_path, include_external)?;
     let config_used = if let Some(path) = matches.get_one::<PathBuf>("config") {
         read_config(path)?
     } else {
@@ -601,6 +628,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     let packages = select_packages(&metadata, include_external, &external_scopes)?;
+    let cargo_dependencies;
+    let graph = match graph_kind {
+        GraphKind::Types => diagram::Graph::Types,
+        GraphKind::Symbols => diagram::Graph::Symbols,
+        GraphKind::Cargo => {
+            // Keep the same source analysis as the other views. Workspace-only
+            // source analysis uses --no-deps, which omits resolved Cargo edges.
+            let resolved;
+            let graph_metadata = if include_external {
+                &metadata
+            } else {
+                resolved = read_metadata(manifest_path, true)?;
+                &resolved
+            };
+            cargo_dependencies =
+                cargo_dependency_graph(graph_metadata, &packages).ok_or_else(|| {
+                    cargo_anatomy::error_with_location(
+                        "missing resolved dependency graph from Cargo",
+                    )
+                })?;
+            diagram::Graph::Cargo(&cargo_dependencies)
+        }
+    };
     let results = analyze_cargo_packages(&metadata, &packages, eval_thresholds)?;
     let mut show_types_crates = HashSet::new();
     let mut name_map = Vec::new();
@@ -626,13 +676,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             || d_prime_ge.is_some_and(|limit| metrics.d_prime >= limit)
     });
 
+    let include_details = show_all || !matches!(graph, diagram::Graph::Types);
     emit_results(
         details_map,
         &name_map,
         cycles,
         format,
-        show_all,
-        &show_types_crates,
+        include_details,
+        &diagram::Options {
+            graph,
+            expanded: &show_types_crates,
+            external_scopes: include_external.then_some(&raw_external_scopes),
+        },
         config_used,
     )?;
     if threshold_failed {

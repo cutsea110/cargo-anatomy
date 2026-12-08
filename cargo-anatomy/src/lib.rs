@@ -17,7 +17,9 @@ use std::panic::Location;
 use syn::File;
 
 pub use source::parse_package;
-pub use workspace::{analyze_cargo_packages, crate_target_name, PackageAnalysis};
+pub use workspace::{
+    analyze_cargo_packages, cargo_dependency_graph, crate_target_name, PackageAnalysis,
+};
 
 /// Wrap an error with file and line information.
 ///
