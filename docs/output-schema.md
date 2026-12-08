@@ -22,8 +22,10 @@ notices such as detected dependency cycles.
 The `meta` object records the version of `cargo-anatomy`, the compiler host
 used during analysis and the configuration values for the run.
 `meta.cargo-anatomy.target` reports the host as `os/architecture` from `RUSTC`
-or `rustc`. If host detection fails, the value is `unknown`. Cargo and symbol
-diagrams include the full compiler host tuple in a comment.
+or `rustc`. If host detection fails, analysis falls back to the platform
+`cargo-anatomy` was built for and the value reports that platform. Cargo and
+symbol diagrams include the full compiler host tuple in a comment, or the same
+fallback platform.
 
 ## Metrics Object
 

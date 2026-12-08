@@ -125,7 +125,7 @@
             "version": { "type": "string" },
             "target": {
               "type": "string",
-              "description": "Compiler host used for analysis as os/architecture, or unknown if unavailable"
+              "description": "Platform used for analysis as os/architecture: the compiler host, or the platform cargo-anatomy was built for when the compiler is unavailable"
             }
           },
           "required": ["version", "target"],

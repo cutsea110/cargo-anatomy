@@ -822,6 +822,28 @@ fi
 }
 
 #[test]
+fn reports_the_build_platform_when_the_compiler_host_is_unavailable() {
+    let ws = create_workspace(&[("app", "pub struct App;")]);
+    let platform = format!("{}/{}", std::env::consts::OS, std::env::consts::ARCH);
+    let run = |args: &[&str]| {
+        let result = cargo_bin_cmd!("cargo-anatomy")
+            .args(args)
+            .env("RUSTC", ws.path().join("missing-rustc"))
+            .current_dir(ws.path())
+            .assert()
+            .success();
+        String::from_utf8(result.get_output().stdout.clone()).unwrap()
+    };
+    let report: serde_json::Value = serde_json::from_str(&run(&[])).unwrap();
+    assert_eq!(report["meta"]["cargo-anatomy"]["target"], platform);
+    let symbols = run(&["--graph=symbols", "-o", "mermaid"]);
+    assert!(
+        symbols.contains(&format!("target=host {platform};")),
+        "{symbols}"
+    );
+}
+
+#[test]
 fn rejects_graph_options_that_need_diagrams_or_symbol_nodes() {
     let result = cargo_bin_cmd!("cargo-anatomy")
         .args(["--graph=symbols"])

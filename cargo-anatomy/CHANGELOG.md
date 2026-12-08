@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.8.3] - 2026-12-08
+
+### Fixed
+
+- Report the platform `cargo-anatomy` was built for instead of `unknown` when the compiler host cannot be detected, matching the cfg values the analysis falls back to.
+- Include `rustc` in the Docker image so `-x` and `--graph=cargo` can resolve dependencies and the compiler host is detected.
+
 ## [0.8.2] - 2026-12-08
 
 ### Added

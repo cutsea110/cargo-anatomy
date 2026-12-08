@@ -19,7 +19,7 @@ pub(crate) struct Options<'a> {
     pub(crate) graph: Graph<'a>,
     pub(crate) expanded: &'a HashSet<String>,
     pub(crate) external_scopes: Option<&'a [String]>,
-    pub(crate) host: Option<&'a str>,
+    pub(crate) host: &'a str,
 }
 
 struct Node<'a> {
@@ -166,7 +166,7 @@ pub(crate) fn render(
         writeln!(
             out,
             "    {comment} graph={graph}; target=host {}; scope={scope}; test_targets=false",
-            options.host.unwrap_or("unknown"),
+            options.host,
         )
         .unwrap();
     }

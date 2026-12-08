@@ -19,11 +19,21 @@ COPY . .
 RUN cargo install --locked --path cargo-anatomy --root /usr/local \
     && strip /usr/local/bin/cargo-anatomy \
     && cp "$(rustup which cargo)" /usr/local/bin/cargo
+# Cargo needs rustc to resolve dependencies and cargo-anatomy asks it for the
+# host cfg values. Keep the toolchain layout so rustc finds its libraries, and
+# add zlib, which the compiler libraries need and the runtime image lacks.
+RUN toolchain="$(dirname "$(dirname "$(rustup which rustc)")")" \
+    && mkdir -p /opt/rustc/bin /opt/rustc/lib \
+    && cp "$toolchain/bin/rustc" /opt/rustc/bin/ \
+    && cp -a "$toolchain"/lib/*.so* /opt/rustc/lib/ \
+    && cp -L "$(ldconfig -p | awk '$1 == "libz.so.1" { print $NF; exit }')" /opt/rustc/lib/
 
 # Stage 2: package
 FROM gcr.io/distroless/cc-debian13 AS runtime
 COPY --from=builder /usr/local/bin/cargo-anatomy /usr/local/bin/
 COPY --from=builder /usr/local/bin/cargo /usr/local/bin/
+COPY --from=builder /opt/rustc /usr/local/rustc
 ENV CARGO=/usr/local/bin/cargo
+ENV RUSTC=/usr/local/rustc/bin/rustc
 WORKDIR /work
 ENTRYPOINT ["/usr/local/bin/cargo-anatomy"]

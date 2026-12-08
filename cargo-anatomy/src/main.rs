@@ -260,7 +260,7 @@ struct Warnings {
 struct ToolInfo {
     /// Version of the `cargo-anatomy` binary.
     version: &'static str,
-    /// Compiler host used for analysis, as OS/architecture.
+    /// Platform used for analysis, as OS/architecture.
     target: String,
 }
 
@@ -671,6 +671,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
 
     let include_details = show_all || !matches!(graph, diagram::Graph::Types);
+    // Without a detected compiler host, analysis falls back to the platform this
+    // binary was built for, so report that platform.
+    let build_platform = format!("{}/{}", std::env::consts::OS, std::env::consts::ARCH);
     emit_results(
         details_map,
         &name_map,
@@ -681,12 +684,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             graph,
             expanded: &show_types_crates,
             external_scopes: include_external.then_some(&raw_external_scopes),
-            host: host.triple(),
+            host: host.triple().unwrap_or(&build_platform),
         },
         Meta {
             cargo_anatomy: ToolInfo {
                 version: env!("CARGO_PKG_VERSION"),
-                target: host.platform().unwrap_or_else(|| "unknown".to_owned()),
+                target: host.platform().unwrap_or_else(|| build_platform.clone()),
             },
             config: config_used,
         },

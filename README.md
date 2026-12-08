@@ -273,8 +273,9 @@ docker run --rm -v $(pwd):/work cutsea110/cargo-anatomy:<version> [ARGS...]
 ```
 
 Any arguments after the image name are forwarded to `cargo-anatomy`. The image
-includes the toolchain `cargo` binary and sets the `CARGO` environment variable
-to that path, so `cargo metadata` works without `rustup`.
+includes the toolchain `cargo` and `rustc` binaries and sets the `CARGO` and
+`RUSTC` environment variables to their paths, so `cargo metadata`, `-x` and
+`--graph=cargo` work without `rustup`.
 
 ### Building an image (for developers)
 
