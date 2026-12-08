@@ -3,7 +3,9 @@ use crate::source::{
     default_features, enable_features, is_library, parse_targets, primary_target, Cfg, Host,
 };
 use crate::{CrateDetail, CrateKind, EvaluationThresholds};
-use cargo_metadata::{Dependency, DependencyKind, Metadata, Node, NodeDep, Package, PackageId};
+use cargo_metadata::{
+    Dependency, DependencyKind, Metadata, Node, NodeDep, Package, PackageId, Resolve,
+};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// A package's analysis and the names used in CLI output.
@@ -24,6 +26,16 @@ pub fn analyze_cargo_packages(
     packages: &[&Package],
     thresholds: &EvaluationThresholds,
 ) -> Result<Vec<PackageAnalysis>, Box<dyn std::error::Error>> {
+    analyze_cargo_packages_for_host(metadata, packages, thresholds, &Host::detect())
+}
+
+/// Analyze selected Cargo packages with the given compiler host and cfg values.
+pub fn analyze_cargo_packages_for_host(
+    metadata: &Metadata,
+    packages: &[&Package],
+    thresholds: &EvaluationThresholds,
+    host: &Host,
+) -> Result<Vec<PackageAnalysis>, Box<dyn std::error::Error>> {
     let packages = unique_packages(packages);
     let package_indices: HashMap<_, _> = packages
         .iter()
@@ -38,8 +50,7 @@ pub fn analyze_cargo_packages(
         .map(|node| (&node.id, node))
         .collect();
 
-    let host = Host::detect();
-    let manifests = ManifestGraph::new(&packages, &host);
+    let manifests = ManifestGraph::new(&packages, host);
     let features = manifests.features(&packages);
     let names = package_names(&packages);
     let parsed: Vec<_> = packages
@@ -54,7 +65,7 @@ pub fn analyze_cargo_packages(
                 package,
                 &Cfg {
                     features: Some(features),
-                    host: Some(&host),
+                    host: Some(host),
                 },
             )
         })
@@ -80,14 +91,22 @@ pub fn analyze_cargo_packages(
                 .collect(),
             library: targets.iter().position(|(target, _)| is_library(target)),
             dependencies: if let Some(node) = resolved.get(&package.id) {
-                resolved_dependencies(node, &package_indices, &host)
+                resolved_dependencies(node, &package_indices, host)
             } else {
                 manifests.dependencies(index, &packages, &features[index])
             },
         })
         .collect();
 
-    let details = analyze(&inputs, thresholds, &HashSet::new());
+    let details = analyze(
+        &inputs,
+        thresholds,
+        &HashSet::new(),
+        &Cfg {
+            features: None,
+            host: Some(host),
+        },
+    );
     Ok(names
         .into_iter()
         .zip(details)
@@ -103,19 +122,17 @@ pub fn analyze_cargo_packages(
 /// Direct, host-active normal Cargo dependencies between the selected packages.
 ///
 /// The keys and values use the same graph names as the analysis dependency maps.
-/// Returns `None` for metadata generated with `--no-deps`.
 pub fn cargo_dependency_graph(
-    metadata: &Metadata,
+    resolve: &Resolve,
     packages: &[&Package],
-) -> Option<BTreeMap<String, BTreeSet<String>>> {
-    let resolve = metadata.resolve.as_ref()?;
+    host: &Host,
+) -> BTreeMap<String, BTreeSet<String>> {
     let packages = unique_packages(packages);
     let names: HashMap<_, _> = packages
         .iter()
         .zip(package_names(&packages))
         .map(|(package, names)| (&package.id, names.graph))
         .collect();
-    let host = Host::detect();
     let mut graph = BTreeMap::new();
     for node in &resolve.nodes {
         let Some(source) = names.get(&node.id) else {
@@ -124,14 +141,14 @@ pub fn cargo_dependency_graph(
         let destinations: BTreeSet<_> = node
             .deps
             .iter()
-            .filter(|dep| active_normal_dependency(dep, &host))
+            .filter(|dep| active_normal_dependency(dep, host))
             .filter_map(|dep| names.get(&dep.pkg).cloned())
             .collect();
         if !destinations.is_empty() {
             graph.insert(source.clone(), destinations);
         }
     }
-    Some(graph)
+    graph
 }
 
 fn unique_packages<'a>(packages: &[&'a Package]) -> Vec<&'a Package> {

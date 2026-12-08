@@ -9,14 +9,17 @@ use syn::punctuated::Punctuated;
 use syn::visit_mut::{self, VisitMut};
 use syn::{Attribute, Expr, File, Item, Lit, Meta, Token};
 
+/// The Rust compiler host and its built-in cfg values.
 #[derive(Default)]
-pub(crate) struct Host {
+pub struct Host {
     triple: Option<String>,
+    flags: HashSet<String>,
     values: HashMap<String, HashSet<String>>,
 }
 
 impl Host {
-    pub(crate) fn detect() -> Self {
+    /// Read the host tuple and cfg values from `RUSTC` or `rustc`.
+    pub fn detect() -> Self {
         let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
         let output = std::process::Command::new(rustc)
             .args(["--print", "host-tuple", "--print", "cfg"])
@@ -29,15 +32,32 @@ impl Host {
         }
         let text = String::from_utf8_lossy(&output.stdout);
         let mut lines = text.lines();
-        let triple = lines.next().map(str::to_owned);
+        let triple = lines
+            .next()
+            .filter(|line| !line.is_empty())
+            .map(str::to_owned);
+        let mut flags = HashSet::new();
         let mut values = HashMap::<_, HashSet<_>>::new();
-        for (key, value) in lines.filter_map(|line| line.split_once('=')) {
-            values
-                .entry(key.to_owned())
-                .or_default()
-                .insert(value.trim_matches('"').to_owned());
+        for line in lines {
+            if let Some((key, value)) = line.split_once('=') {
+                values
+                    .entry(key.to_owned())
+                    .or_default()
+                    .insert(value.trim_matches('"').to_owned());
+            } else {
+                flags.insert(line.to_owned());
+            }
         }
-        Self { triple, values }
+        Self {
+            triple,
+            flags,
+            values,
+        }
+    }
+
+    /// The compiler's host tuple when detection succeeded.
+    pub fn triple(&self) -> Option<&str> {
+        self.triple.as_deref()
     }
 
     pub(crate) fn matches(&self, platform: &str) -> bool {
@@ -54,9 +74,7 @@ impl Host {
                     != Some(false)
             })
         } else {
-            self.triple
-                .as_deref()
-                .is_none_or(|triple| triple == platform)
+            self.triple().is_none_or(|triple| triple == platform)
         }
     }
 }
@@ -71,8 +89,13 @@ impl Cfg<'_> {
     fn predicate(&self, meta: &Meta) -> Option<bool> {
         match meta {
             Meta::Path(path) if path.is_ident("test") || path.is_ident("doctest") => Some(false),
-            Meta::Path(path) if path.is_ident("unix") => Some(cfg!(unix)),
-            Meta::Path(path) if path.is_ident("windows") => Some(cfg!(windows)),
+            Meta::Path(path) if path.is_ident("unix") || path.is_ident("windows") => {
+                let flag = path.get_ident()?.to_string();
+                Some(match self.host.filter(|host| host.triple().is_some()) {
+                    Some(host) => host.flags.contains(&flag),
+                    None => (flag == "unix" && cfg!(unix)) || (flag == "windows" && cfg!(windows)),
+                })
+            }
             Meta::NameValue(value) => {
                 let Expr::Lit(value_expr) = &value.value else {
                     return None;
@@ -81,11 +104,17 @@ impl Cfg<'_> {
                     return None;
                 };
                 let arg = value_expr.value();
-                match value.path.get_ident()?.to_string().as_str() {
-                    "feature" => self
+                let key = value.path.get_ident()?.to_string();
+                if key == "feature" {
+                    return self
                         .features
                         .as_ref()
-                        .map(|features| features.contains(&arg)),
+                        .map(|features| features.contains(&arg));
+                }
+                if let Some(host) = self.host.filter(|host| host.triple().is_some()) {
+                    return host.values.get(&key).map(|values| values.contains(&arg));
+                }
+                match key.as_str() {
                     "target_arch" => Some(arg == std::env::consts::ARCH),
                     "target_os" => Some(arg == std::env::consts::OS),
                     "target_family" => Some(arg == std::env::consts::FAMILY),
@@ -96,10 +125,7 @@ impl Cfg<'_> {
                     "target_pointer_width" => {
                         arg.parse::<u32>().ok().map(|bits| usize::BITS == bits)
                     }
-                    key => self
-                        .host
-                        .and_then(|host| host.values.get(key))
-                        .map(|values| values.contains(&arg)),
+                    _ => None,
                 }
             }
             Meta::List(list) => {

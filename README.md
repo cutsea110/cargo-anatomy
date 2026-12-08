@@ -112,19 +112,25 @@ cargo anatomy --graph=symbols -o dot
 | View | Dependency arrows between packages |
 | --- | --- |
 | `types` (default) | With `-a`, labels count distinct source classes that depend on at least one class in the destination package. A resolved use involving only non-class symbols can produce an edge labeled `0`. |
-| `cargo` | Each edge represents one resolved direct normal Cargo dependency active for the host, regardless of the dependency key or the number of source uses. An edge says `no use detected` when source analysis finds no references to symbols defined in that destination. |
+| `cargo` | Each edge represents a resolved direct normal Cargo dependency active for the host. The label `no resolved symbol edge` marks pairs absent from the symbols view. |
 | `symbols` | Labels count distinct source symbols that refer to any symbol in the destination package. References from the same source to multiple symbols in that package count once. Free functions and constants contribute. The analyzer attributes references in methods to their owning types. |
 
 All views display the same class-based metrics and evaluations. The Cargo and
 symbol views show edges without `-a` and record the host, package scope and test
-target setting in diagram comments. The package scope follows `-x` and
-`--external-scope`. The Cargo view requires Cargo to resolve dependencies even
-when the diagram shows only workspace packages.
+target setting in diagram comments. The host tuple comes from `RUSTC` or
+`rustc`. The package scope follows `-x` and `--external-scope`.
+
+The Cargo view runs dependency resolution even for a workspace-only diagram.
+As with `-x`, Cargo may create or update `Cargo.lock` and access the network to
+resolve or fetch dependencies. Set `CARGO_NET_OFFLINE=true` when the dependencies
+are cached and you want to run without network access.
 
 If A depends on B and B re-exports a type defined by C, the Cargo view draws
 A → B. The source views draw A → C when C is in scope and the reference is
-resolved. In that case, A → B may say `no use detected`. This label reports what
-the analyzer found.
+resolved. A dependency used for re-exports, derives, or references inside macro
+arguments may have no corresponding edge in the symbols view. Use the Cargo
+view to audit declared dependencies and the symbols view to inspect the
+references found by source analysis.
 
 Use `--show-types-crates=<CRATE1,CRATE2>` to expand selected packages into
 individual source symbols in the types and symbols views. The types view

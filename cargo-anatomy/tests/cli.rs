@@ -689,20 +689,16 @@ fn compares_cargo_dependencies_with_source_uses() {
         "{expanded}"
     );
 
+    assert!(!root.join("Cargo.lock").exists());
     let cargo = graph(&["--graph=cargo", "-o", "mermaid"]);
-    assert_eq!(
-        cargo.matches(r#"app -->|"1"| adapter"#).count(),
-        1,
-        "{cargo}"
-    );
-    assert!(
-        cargo.contains(r#"app -->|"1 (no use detected)"| facade"#),
-        "{cargo}"
-    );
-    assert!(
-        cargo.contains(r#"app -->|"1 (no use detected)"| unused"#),
-        "{cargo}"
-    );
+    assert_eq!(cargo.matches("app --> adapter").count(), 1, "{cargo}");
+    for edge in [
+        r#"app -->|"no resolved symbol edge"| facade"#,
+        r#"facade -->|"no resolved symbol edge"| protocol"#,
+        r#"app -->|"no resolved symbol edge"| unused"#,
+    ] {
+        assert!(cargo.contains(edge), "missing {edge} in {cargo}");
+    }
     for missing in [
         "protocol",
         "optional",
@@ -714,7 +710,7 @@ fn compares_cargo_dependencies_with_source_uses() {
             !cargo
                 .lines()
                 .any(|line| line.trim_start().starts_with("app -->")
-                    && line.ends_with(&format!("| {missing}"))),
+                    && line.ends_with(&format!(" {missing}"))),
             "{cargo}"
         );
     }
@@ -725,6 +721,90 @@ fn compares_cargo_dependencies_with_source_uses() {
                 .filter(|line| line.contains("[\""))
                 .eq(types.lines().filter(|line| line.contains("[\""))),
             "{graph}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn uses_the_detected_compiler_host_for_graph_filtering_and_reporting() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let ws = create_workspace(&[
+        (
+            "app",
+            r#"
+            #[cfg(windows)]
+            pub struct Windows(pub family::Windows);
+            #[cfg(target_os = "windows")]
+            pub struct Platform(pub platform::Windows);
+            #[cfg(unix)]
+            pub struct Unix(pub unix_only::Unix);
+        "#,
+        ),
+        ("family", "pub struct Windows;"),
+        ("platform", "pub struct Windows;"),
+        ("unix_only", "pub struct Unix;"),
+    ]);
+    let mut manifest = std::fs::OpenOptions::new()
+        .append(true)
+        .open(ws.path().join("app/Cargo.toml"))
+        .unwrap();
+    write!(
+        manifest,
+        r#"
+        [target.'cfg(windows)'.dependencies]
+        family = {{ path = "../family" }}
+        [target.'x86_64-pc-windows-msvc'.dependencies]
+        platform = {{ path = "../platform" }}
+        [target.'cfg(unix)'.dependencies]
+        unix_only = {{ path = "../unix_only" }}
+    "#
+    )
+    .unwrap();
+
+    let rustc = ws.path().join("rustc-wrapper");
+    std::fs::write(
+        &rustc,
+        r#"#!/bin/sh
+if [ "$*" = "--print host-tuple --print cfg" ]; then
+    printf '%s\n' x86_64-pc-windows-msvc windows 'target_os="windows"'
+else
+    exec "${ANATOMY_TEST_RUSTC:-rustc}" "$@"
+fi
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&rustc, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    for (view, family_edge, platform_edge) in [
+        ("cargo", "app --> family", "app --> platform"),
+        (
+            "symbols",
+            r#"app -->|"1"| family"#,
+            r#"app -->|"1"| platform"#,
+        ),
+    ] {
+        let mut cmd = cargo_bin_cmd!("cargo-anatomy");
+        if let Some(compiler) = std::env::var_os("RUSTC") {
+            cmd.env("ANATOMY_TEST_RUSTC", compiler);
+        }
+        let result = cmd
+            .args(["--graph", view, "-o", "mermaid"])
+            .env("RUSTC", &rustc)
+            .current_dir(ws.path())
+            .assert()
+            .success();
+        let output = String::from_utf8_lossy(&result.get_output().stdout);
+        assert!(
+            output.contains("target=host x86_64-pc-windows-msvc"),
+            "{output}"
+        );
+        assert!(output.contains(family_edge), "{output}");
+        assert!(output.contains(platform_edge), "{output}");
+        assert!(
+            !output.lines().any(|line| line.ends_with(" unix_only")),
+            "{output}"
         );
     }
 }
@@ -2299,10 +2379,7 @@ fn include_external_uses_resolved_normal_dependencies() {
         .assert()
         .success();
     let dot = String::from_utf8_lossy(&result.get_output().stdout);
-    assert!(
-        dot.contains("\"app\" -> \"regular\" [taillabel=\"1\"]"),
-        "{dot}"
-    );
+    assert!(dot.contains("\"app\" -> \"regular\";"), "{dot}");
     assert!(dot.contains("matching [\"dep:regular\"]"), "{dot}");
     assert!(!dot.contains("\"platform\""), "{dot}");
 }

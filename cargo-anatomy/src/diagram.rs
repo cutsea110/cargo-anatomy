@@ -19,6 +19,7 @@ pub(crate) struct Options<'a> {
     pub(crate) graph: Graph<'a>,
     pub(crate) expanded: &'a HashSet<String>,
     pub(crate) external_scopes: Option<&'a [String]>,
+    pub(crate) host: Option<&'a str>,
 }
 
 struct Node<'a> {
@@ -164,9 +165,8 @@ pub(crate) fn render(
         };
         writeln!(
             out,
-            "    {comment} graph={graph}; target=host {}/{}; scope={scope}; test_targets=false",
-            std::env::consts::OS,
-            std::env::consts::ARCH,
+            "    {comment} graph={graph}; target=host {}; scope={scope}; test_targets=false",
+            options.host.unwrap_or("unknown"),
         )
         .unwrap();
     }
@@ -234,22 +234,19 @@ fn draw_cargo_edges(
         .details
         .as_ref()
         .expect("Cargo view has source details");
-    let used_packages: HashSet<_> = details
+    let symbol_destinations: HashSet<_> = details
         .external_depends_on
         .values()
         .flat_map(|packages| packages.keys())
         .collect();
     for destination in destinations {
-        let label = if used_packages.contains(destination) {
-            "1"
-        } else {
-            "1 (no use detected)"
-        };
+        let label =
+            (!symbol_destinations.contains(destination)).then_some("no resolved symbol edge");
         draw_edge(
             out,
             &node.id,
             &nodes[destination.as_str()].id,
-            Some(label),
+            label,
             format,
         );
     }

@@ -16,9 +16,10 @@ use std::io;
 use std::panic::Location;
 use syn::File;
 
-pub use source::parse_package;
+pub use source::{parse_package, Host as AnalysisHost};
 pub use workspace::{
-    analyze_cargo_packages, cargo_dependency_graph, crate_target_name, PackageAnalysis,
+    analyze_cargo_packages, analyze_cargo_packages_for_host, cargo_dependency_graph,
+    crate_target_name, PackageAnalysis,
 };
 
 /// Wrap an error with file and line information.
@@ -615,12 +616,15 @@ pub fn analyze_package(
             .collect(),
         dependencies: HashMap::new(),
     };
-    Ok(
-        analysis::analyze(&[input], &EvaluationThresholds::default(), workspace_types)
-            .pop()
-            .expect("one result for the package")
-            .metrics,
+    Ok(analysis::analyze(
+        &[input],
+        &EvaluationThresholds::default(),
+        workspace_types,
+        &cfg,
     )
+    .pop()
+    .expect("one result for the package")
+    .metrics)
 }
 
 /// Analyze syntax trees sharing a crate root to produce package metrics.

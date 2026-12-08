@@ -6,9 +6,10 @@
 mod diagram;
 
 use cargo_anatomy::{
-    analyze_cargo_packages, cargo_dependency_graph, crate_target_name, CrateDetail, CrateKind,
+    analyze_cargo_packages_for_host, cargo_dependency_graph, crate_target_name, AnalysisHost,
+    CrateDetail, CrateKind,
 };
-use cargo_metadata::{DependencyKind, Metadata, MetadataCommand, NodeDep, Package};
+use cargo_metadata::{DependencyKind, Metadata, MetadataCommand, NodeDep, Package, Resolve};
 use clap::{Arg, ArgAction, Command, ValueEnum};
 use log::info;
 use serde::Serialize;
@@ -38,7 +39,7 @@ impl OutputFormat {
 
 #[derive(Clone, Copy, ValueEnum)]
 enum GraphKind {
-    /// Source dependencies weighted by class-to-class coupling (requires -a)
+    /// Class-to-class coupling, with dependency edges when -a is set
     Types,
     /// Resolved direct normal Cargo dependencies for the host
     Cargo,
@@ -351,10 +352,7 @@ fn select_packages<'a>(
             .filter(|pkg| workspace.contains(&pkg.id))
             .collect());
     }
-    let resolve = metadata
-        .resolve
-        .as_ref()
-        .ok_or("no resolved Cargo dependency graph")?;
+    let resolve = resolved_graph(metadata)?;
     let packages: HashMap<_, _> = metadata.packages.iter().map(|pkg| (&pkg.id, pkg)).collect();
     let mut external = HashSet::new();
     for node in resolve
@@ -388,6 +386,12 @@ fn select_packages<'a>(
         .iter()
         .filter(|pkg| workspace.contains(&pkg.id) || external.contains(&pkg.id))
         .collect())
+}
+
+fn resolved_graph(metadata: &Metadata) -> Result<&Resolve, Box<dyn std::error::Error>> {
+    metadata.resolve.as_ref().ok_or_else(|| {
+        cargo_anatomy::error_with_location("missing resolved dependency graph from Cargo")
+    })
 }
 
 fn read_metadata(
@@ -628,6 +632,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     let packages = select_packages(&metadata, include_external, &external_scopes)?;
+    let host = AnalysisHost::detect();
     let cargo_dependencies;
     let graph = match graph_kind {
         GraphKind::Types => diagram::Graph::Types,
@@ -643,15 +648,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 &resolved
             };
             cargo_dependencies =
-                cargo_dependency_graph(graph_metadata, &packages).ok_or_else(|| {
-                    cargo_anatomy::error_with_location(
-                        "missing resolved dependency graph from Cargo",
-                    )
-                })?;
+                cargo_dependency_graph(resolved_graph(graph_metadata)?, &packages, &host);
             diagram::Graph::Cargo(&cargo_dependencies)
         }
     };
-    let results = analyze_cargo_packages(&metadata, &packages, eval_thresholds)?;
+    let results = analyze_cargo_packages_for_host(&metadata, &packages, eval_thresholds, &host)?;
     let mut show_types_crates = HashSet::new();
     let mut name_map = Vec::new();
     let mut details_map = HashMap::new();
@@ -687,6 +688,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             graph,
             expanded: &show_types_crates,
             external_scopes: include_external.then_some(&raw_external_scopes),
+            host: host.triple(),
         },
         config_used,
     )?;

@@ -99,7 +99,7 @@ struct Index {
 }
 
 impl Index {
-    fn build(crates: &[CrateInput<'_>]) -> (Self, Vec<Vec<ScopeId>>) {
+    fn build(crates: &[CrateInput<'_>], cfg: &Cfg<'_>) -> (Self, Vec<Vec<ScopeId>>) {
         let mut index = Self::default();
         let roots: Vec<Vec<_>> = crates
             .iter()
@@ -141,7 +141,7 @@ impl Index {
                 let mut collector = Collect {
                     index: &mut index,
                     scope: root,
-                    cfg: Cfg::default(),
+                    cfg,
                 };
                 for file in &input.targets[target].files {
                     collector.visit_file(file);
@@ -221,7 +221,7 @@ impl Index {
 struct Collect<'a> {
     index: &'a mut Index,
     scope: ScopeId,
-    cfg: Cfg<'a>,
+    cfg: &'a Cfg<'a>,
 }
 
 impl Collect<'_> {
@@ -720,6 +720,7 @@ struct HintCollector<'a> {
     resolver: Resolver<'a>,
     hints: &'a mut TypeHints,
     scope: ScopeId,
+    cfg: &'a Cfg<'a>,
 }
 
 impl HintCollector<'_> {
@@ -754,6 +755,9 @@ impl HintCollector<'_> {
 
 impl<'ast> Visit<'ast> for HintCollector<'_> {
     fn visit_item(&mut self, item: &'ast Item) {
+        if !self.cfg.active(item_attrs(item)) {
+            return;
+        }
         let owner = self.resolver.0.items.get(&(item as *const Item)).copied();
         match item {
             Item::Struct(item) => {
@@ -806,9 +810,7 @@ impl<'ast> Visit<'ast> for HintCollector<'_> {
             }
             _ => {}
         }
-        if Cfg::default().active(item_attrs(item)) {
-            visit::visit_item(self, item);
-        }
+        visit::visit_item(self, item);
     }
 
     fn visit_item_mod(&mut self, item: &'ast syn::ItemMod) {
@@ -835,6 +837,7 @@ struct References<'a> {
     hints: &'a TypeHints,
     edges: &'a mut HashSet<(SymbolId, SymbolId)>,
     scope: ScopeId,
+    cfg: &'a Cfg<'a>,
     owner: Option<SymbolId>,
     namespace: Namespace,
     generic_types: HashMap<String, Option<SymbolId>>,
@@ -971,7 +974,7 @@ impl References<'_> {
 
 impl<'ast> Visit<'ast> for References<'_> {
     fn visit_item(&mut self, item: &'ast Item) {
-        if !Cfg::default().active(item_attrs(item)) {
+        if !self.cfg.active(item_attrs(item)) {
             return;
         }
         let previous = self.owner;
@@ -1012,13 +1015,13 @@ impl<'ast> Visit<'ast> for References<'_> {
     }
 
     fn visit_impl_item_fn(&mut self, item: &'ast syn::ImplItemFn) {
-        if Cfg::default().active(&item.attrs) {
+        if self.cfg.active(&item.attrs) {
             self.with_signature(&item.sig, |this| visit::visit_impl_item_fn(this, item));
         }
     }
 
     fn visit_trait_item_fn(&mut self, item: &'ast syn::TraitItemFn) {
-        if Cfg::default().active(&item.attrs) {
+        if self.cfg.active(&item.attrs) {
             self.with_signature(&item.sig, |this| visit::visit_trait_item_fn(this, item));
         }
     }
@@ -1123,8 +1126,9 @@ pub(crate) fn analyze(
     crates: &[CrateInput<'_>],
     thresholds: &EvaluationThresholds,
     unqualified_external: &HashSet<String>,
+    cfg: &Cfg<'_>,
 ) -> Vec<CrateDetail> {
-    let (mut index, roots) = Index::build(crates);
+    let (mut index, roots) = Index::build(crates, cfg);
     if !unqualified_external.is_empty() {
         let scope = index.scopes.len();
         index.scopes.push(Scope {
@@ -1146,9 +1150,10 @@ pub(crate) fn analyze(
                 resolver: Resolver(&index),
                 hints: &mut hints,
                 scope,
+                cfg,
             };
             for file in &target.files {
-                if Cfg::default().active(&file.attrs) {
+                if cfg.active(&file.attrs) {
                     visitor.visit_file(file);
                 }
             }
@@ -1163,13 +1168,14 @@ pub(crate) fn analyze(
                 hints: &hints,
                 edges: &mut edges,
                 scope,
+                cfg,
                 owner: None,
                 namespace: Namespace::Any,
                 generic_types: HashMap::new(),
                 locals: Vec::new(),
             };
             for file in &target.files {
-                if Cfg::default().active(&file.attrs) {
+                if cfg.active(&file.attrs) {
                     visitor.visit_file(file);
                 }
             }
@@ -1324,7 +1330,7 @@ fn ast_input<'a>(
 
 pub(crate) fn definitions(files: &[File]) -> HashMap<String, ClassKind> {
     let inputs = [ast_input("", files, HashMap::new())];
-    let (index, roots) = Index::build(&inputs);
+    let (index, roots) = Index::build(&inputs, &Cfg::default());
     let names = index.paths(&inputs, &roots);
     index
         .symbols
@@ -1352,7 +1358,7 @@ pub(crate) fn legacy<'a>(
         .iter()
         .map(|&(name, files)| ast_input(name, files, packages.clone()))
         .collect();
-    let details = analyze(&inputs, thresholds, external);
+    let details = analyze(&inputs, thresholds, external, &Cfg::default());
     crates
         .into_iter()
         .map(|(name, _)| name.to_string())

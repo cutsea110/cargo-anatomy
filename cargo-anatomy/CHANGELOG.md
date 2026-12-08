@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Added
+
+- Show resolved direct Cargo dependencies or source symbol references in DOT and Mermaid diagrams with `--graph=cargo` and `--graph=symbols`.
+
 ## [0.8.1] - 2026-12-07
 
 ### Changed
