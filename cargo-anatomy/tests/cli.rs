@@ -608,6 +608,7 @@ fn compares_cargo_dependencies_with_source_uses() {
             impl iface::Port for Slow {}
             impl iface::Port for Mock {}
             pub fn ping() { iface::ping(); iface::ping(); }
+            pub const PING: fn() = iface::ping;
             "#,
         ),
         ("iface", "pub trait Port {} pub fn ping() {}"),
@@ -660,8 +661,8 @@ fn compares_cargo_dependencies_with_source_uses() {
         String::from_utf8(result).unwrap()
     };
     let types = graph(&["-a", "-o", "mermaid"]);
-    assert!(types.contains("app --|0|--> adapter"), "{types}");
-    assert!(types.contains("adapter --|3|--> iface"), "{types}");
+    assert!(types.contains("app --|1|--> adapter"), "{types}");
+    assert!(types.contains("adapter --|4|--> iface"), "{types}");
     assert!(types.contains("app --|1|--> protocol"), "{types}");
     assert!(!types.contains("--> facade"), "{types}");
 
@@ -672,7 +673,7 @@ fn compares_cargo_dependencies_with_source_uses() {
         "{symbols}"
     );
     assert!(symbols.contains(r#"app -->|"1"| adapter"#), "{symbols}");
-    assert!(symbols.contains(r#"adapter -->|"4"| iface"#), "{symbols}");
+    assert!(symbols.contains(r#"adapter -->|"5"| iface"#), "{symbols}");
     assert!(symbols.contains(r#"app -->|"1"| protocol"#), "{symbols}");
     for missing in ["facade", "unused", "dev_only"] {
         assert!(
@@ -2007,8 +2008,8 @@ fn follows_cargo_targets_and_active_module_declarations() {
 
     let report = json_report(dir.path(), &[]);
     let result = find_package(&report, "app");
-    assert_eq!(result["metrics"]["n"], 8);
-    assert_eq!(result["metrics"]["a"], 0.125);
+    assert_eq!(result["metrics"]["n"], 9);
+    assert_eq!(result["metrics"]["a"], 1.0 / 9.0);
     assert_eq!(result["metrics"]["r"], 2);
     assert_eq!(
         result["details"]["internal_depends_on"],
@@ -2030,7 +2031,8 @@ fn follows_cargo_targets_and_active_module_declarations() {
             "Leaf",
             "Production",
             "Record",
-            "Unused"
+            "Unused",
+            "main"
         ]
     );
 }
@@ -2056,7 +2058,7 @@ fn reads_a_proc_macro_library_from_its_cargo_target_path() {
 }
 
 #[test]
-fn coupling_counts_unique_classes_at_the_source_of_class_to_class_edges() {
+fn cohesion_and_coupling_count_free_functions_as_class_like_definitions() {
     let dir = create_workspace(&[
         (
             "app",
@@ -2064,8 +2066,12 @@ fn coupling_counts_unique_classes_at_the_source_of_class_to_class_edges() {
             pub struct First(pub alpha::A, pub alpha::B, pub beta::C);
             pub struct Second(pub alpha::A);
             pub struct FunctionCaller;
-            impl FunctionCaller { pub fn call() { alpha::helper(); } }
-            pub fn free() -> alpha::A { alpha::A }
+            impl FunctionCaller {
+                pub fn call() { alpha::helper(); let _ = free(beta::C); }
+            }
+            pub trait Port { fn run(&self) -> beta::C; }
+            pub fn free(_: beta::C) -> alpha::A { alpha::A }
+            fn unused() {}
             pub const VALUE: alpha::B = alpha::B;
         "#,
         ),
@@ -2089,11 +2095,25 @@ fn coupling_counts_unique_classes_at_the_source_of_class_to_class_edges() {
     }
     let report = json_report(dir.path(), &[]);
     let app = find_package(&report, "app");
-    assert_eq!(app["metrics"]["ce"], 2);
+    assert_eq!(app["metrics"]["n"], 6);
+    assert_eq!(app["metrics"]["r"], 1);
+    assert_eq!(app["metrics"]["h"], 2.0 / 6.0);
+    assert_eq!(app["metrics"]["a"], 1.0 / 6.0);
+    assert_eq!(app["metrics"]["ce"], 5);
     assert_eq!(app["metrics"]["ca"], 1);
-    assert_eq!(app["metrics"]["i"], 2.0 / 3.0);
-    assert_eq!(find_package(&report, "alpha")["metrics"]["ca"], 2);
-    assert_eq!(find_package(&report, "beta")["metrics"]["ca"], 1);
+    assert_eq!(app["metrics"]["i"], 5.0 / 6.0);
+    assert_eq!(find_package(&report, "alpha")["metrics"]["ca"], 4);
+    assert_eq!(find_package(&report, "beta")["metrics"]["ca"], 4);
+    assert_eq!(
+        app["details"]["internal_depends_on"]["FunctionCaller"],
+        serde_json::json!(["free"])
+    );
+    for name in ["free", "unused"] {
+        assert!(app["details"]["classes"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!({"name": name, "kind": "Function"})));
+    }
     assert_eq!(
         app["details"]["external_depends_on"]["FunctionCaller"]["alpha"],
         serde_json::json!(["helper"])
@@ -2114,11 +2134,11 @@ fn coupling_counts_unique_classes_at_the_source_of_class_to_class_edges() {
         .success();
     assert_contains(
         &diagram.get_output().stdout,
-        "\"app\" -> \"alpha\" [taillabel=\"2\"]",
+        "\"app\" -> \"alpha\" [taillabel=\"4\"]",
     );
     assert_contains(
         &diagram.get_output().stdout,
-        "\"app\" -> \"beta\" [taillabel=\"1\"]",
+        "\"app\" -> \"beta\" [taillabel=\"4\"]",
     );
 }
 
@@ -2232,7 +2252,7 @@ fn distinguishes_a_library_and_binary_with_same_named_types() {
 
     let report = json_report(dir.path(), &[]);
     let app = find_package(&report, "app");
-    assert_eq!(app["metrics"]["n"], 3);
+    assert_eq!(app["metrics"]["n"], 4);
     assert_eq!(app["metrics"]["r"], 2);
     assert_eq!(app["metrics"]["ce"], 0);
     let classes: Vec<_> = app["details"]["classes"]
@@ -2241,7 +2261,10 @@ fn distinguishes_a_library_and_binary_with_same_named_types() {
         .iter()
         .map(|class| class["name"].as_str().unwrap())
         .collect();
-    assert_eq!(classes, ["Binary", "bin:app::Shared", "lib:app::Shared"]);
+    assert_eq!(
+        classes,
+        ["Binary", "bin:app::Shared", "lib:app::Shared", "main"]
+    );
     assert_eq!(
         app["details"]["internal_depends_on"]["Binary"],
         serde_json::json!(["bin:app::Shared", "lib:app::Shared"])
@@ -2472,8 +2495,8 @@ fn analyzes_bare_callable_trait_objects_from_legacy_dependencies() {
         .unwrap();
         let report = json_report(ws.path(), &["-x"]);
         let package = find_package(&report, "legacy");
-        assert_eq!(package["metrics"]["n"], 5);
-        assert_eq!(package["metrics"]["r"], 4);
+        assert_eq!(package["metrics"]["n"], 6);
+        assert_eq!(package["metrics"]["r"], 5);
         assert_eq!(
             package["details"]["internal_depends_on"],
             serde_json::json!({

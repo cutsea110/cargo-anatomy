@@ -19,17 +19,24 @@ cargo install cargo-anatomy
 
 ## Metrics
 
-- **N** — number of classes in the crate (`struct`, `enum`, `trait` and `type` definitions).
-- **R** — number of internal class relationships. Each unique reference from one class to another within the same crate counts once.
+The metrics count `struct`, `enum`, `trait` and `type` definitions and free
+functions. A free function counts as one definition even when it has no
+references. Its signature and body can both contribute dependencies. Methods
+contribute dependencies through their owning type. Constants, statics and
+macros appear in source dependency details and in the symbols view.
+
+- **N** counts the eligible definitions in the crate.
+- **R** counts distinct source-to-destination relationships between eligible definitions in the same crate.
 - **H** — relational cohesion: `H = (R + 1) / N`.
-- **Ca** — afferent coupling: the number of distinct classes in other analyzed packages that depend on a class in this package.
-- **Ce** — efferent coupling: the number of distinct classes in this package that depend on a class in another analyzed package.
-- **A** — abstraction: ratio of abstract classes (traits) to total classes, `A = abstract_classes / N`.
+- **Ca** counts distinct eligible definitions in other analyzed packages that depend on eligible definitions here.
+- **Ce** counts distinct eligible definitions here that depend on eligible definitions in any other analyzed package.
+- **A** is the number of traits divided by `N`.
 - **I** — instability: `I = Ce / (Ce + Ca)`.
 - **D** — distance from the main sequence: `D = |A + I - 1| / sqrt(2)`.
 - **D'** — normalized distance from the main sequence: `D' = |A + I - 1|`.
 
-Functions, constants, statics and macros can appear in dependency details. Only relationships between the four class kinds listed under **N** affect **R**, **Ca** and **Ce**.
+Each source contributes at most once to the relevant coupling count, even if
+it refers to several external definitions or packages.
 
 ## Evaluation
 Each metric is also mapped to a qualitative label. These labels are assigned using the following thresholds:
@@ -41,7 +48,7 @@ Each metric is also mapped to a qualitative label. These labels are assigned usi
   - ≤ 0.4 → `good`.
   - ≥ 0.6 → `useless` if `A + I - 1 ≥ 0`, otherwise `painful`.
   - otherwise `balanced`.
-`cargo-anatomy` also reports the list of classes discovered in each crate and detailed dependency graphs when invoked with the `-a` flag.
+`cargo-anatomy` also reports the definitions discovered in each crate and detailed dependency graphs when invoked with the `-a` flag.
 
 ## Usage
 
@@ -52,7 +59,7 @@ cargo anatomy
 # Analyze a specific manifest
 cargo anatomy --manifest-path path/to/Cargo.toml
 
-# Show detailed class and dependency information
+# Show detailed definitions and dependency information
 cargo anatomy -a
 
 # Include direct external dependencies in metrics
@@ -99,7 +106,7 @@ Supported selectors are `pkg:<NAME>`, `pkg-prefix:<PREFIX>`, `crate:<NAME>`,
 comma-separated values.
 
 Use `-o yaml` for YAML output. With `-a`, JSON and YAML include each package's
-classes and source dependency details, including whether the package belongs to
+types, free functions, macros and source dependency details, including whether the package belongs to
 the workspace or is external.
 
 ### Dependency diagrams
@@ -112,11 +119,11 @@ cargo anatomy --graph=symbols -o dot
 
 | View | Dependency arrows between packages |
 | --- | --- |
-| `types` (default) | With `-a`, labels count distinct source classes that depend on at least one class in the destination package. A resolved use involving only non-class symbols can produce an edge labeled `0`. |
+| `types` (default) | With `-a`, labels count distinct source types and free functions that depend on at least one type or free function in the destination package. An edge with no relationship between counted definitions has a label of `0`. |
 | `cargo` | Each edge represents a resolved direct normal Cargo dependency active for the host. The label `no resolved symbol edge` marks pairs absent from the symbols view. |
 | `symbols` | Labels count distinct source symbols that refer to any symbol in the destination package. References from the same source to multiple symbols in that package count once. Free functions and constants contribute. The analyzer attributes references in methods to their owning types. |
 
-All views display the same class-based metrics and evaluations. The Cargo and
+All views display the same metrics and evaluations. The Cargo and
 symbol views show edges without `-a` and record the host, package scope and test
 target setting in diagram comments. The host tuple comes from `RUSTC` or
 `rustc`. The package scope follows `-x` and `--external-scope`.

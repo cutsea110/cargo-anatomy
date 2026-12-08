@@ -85,11 +85,13 @@ pub enum ClassKind {
     Trait,
     /// A `type` alias.
     TypeAlias,
+    /// A free function definition.
+    Function,
     /// A `macro_rules!` or other macro definition.
     Macro,
 }
 
-/// Metadata about a type defined in a crate.
+/// Metadata about a type, free function or macro defined in a crate.
 #[derive(Debug, Serialize, Clone)]
 pub struct ClassInfo {
     /// Source name, qualified when needed to distinguish definitions.
@@ -110,22 +112,22 @@ pub enum CrateKind {
 
 /// Quantitative metrics describing the coupling and cohesion of a crate.
 ///
-/// Values are derived from the relationships between types and follow the
+/// Values are derived from relationships between types and free functions and follow the
 /// definitions popularised by Robert C. Martin. Each field is documented with
 /// the formula used to compute it.
 #[derive(Debug, Serialize, Clone)]
 pub struct Metrics {
-    /// Number of internal type relationships.
+    /// Number of internal relationships among types and free functions.
     pub r: usize,
-    /// Total number of type definitions.
+    /// Total number of type and free function definitions.
     pub n: usize,
     /// Relational cohesion calculated as `(r + 1) / n`.
     pub h: f64,
-    /// Number of external classes that depend on any of this package's classes.
+    /// Number of external types and free functions that depend on a counted definition here.
     pub ca: usize,
-    /// Number of classes in this package that depend on any external class.
+    /// Number of types and free functions here that depend on a counted definition elsewhere.
     pub ce: usize,
-    /// Abstraction ratio of traits to total types.
+    /// Ratio of traits to all counted definitions.
     pub a: f64,
     /// Instability ratio `ce / (ce + ca)`.
     pub i: f64,
@@ -429,21 +431,21 @@ pub struct CrateDetail {
     pub metrics: Metrics,
     /// Qualitative evaluation of the metrics.
     pub evaluation: Evaluation,
-    /// All types defined within the crate.
+    /// Types, free functions and macros defined within the crate.
     pub classes: Vec<ClassInfo>,
-    /// Mapping of type names to the types they depend on within the crate.
+    /// Mapping of symbols to the symbols they depend on within the crate.
     pub internal_depends_on: BTreeMap<String, Vec<String>>,
     /// Inverse mapping of [`internal_depends_on`].
     pub internal_depended_by: BTreeMap<String, Vec<String>>,
-    /// External dependencies keyed by crate and type.
+    /// External dependencies keyed by source symbol and destination crate.
     pub external_depends_on: BTreeMap<String, BTreeMap<String, Vec<String>>>,
-    /// External dependents keyed by crate and type.
+    /// External dependents keyed by target symbol and source crate.
     pub external_depended_by: BTreeMap<String, BTreeMap<String, Vec<String>>>,
 }
 
-/// Traverse parsed syntax trees and collect all type definitions, counting traits.
+/// Traverse parsed syntax trees and collect types, free functions and macros, counting traits.
 ///
-/// Returns a mapping from type name to [`ClassKind`] together with the number of
+/// Returns a mapping from definition name to [`ClassKind`] together with the number of
 /// trait definitions encountered. Items marked as tests are ignored.
 pub fn collect_defined(files: &[File]) -> (HashMap<String, ClassKind>, usize) {
     let classes = analysis::definitions(files);
@@ -1028,8 +1030,8 @@ mod tests {
         let a_info = info.get("crate_a").unwrap();
         let b_info = info.get("crate_b").unwrap();
 
-        assert_eq!(b_info.metrics.ce, 0);
-        assert_eq!(a_info.metrics.ca, 0);
+        assert_eq!(b_info.metrics.ce, 1);
+        assert_eq!(a_info.metrics.ca, 1);
         assert!(b_info
             .external_depends_on
             .get("RuntimeMode")
@@ -1055,8 +1057,8 @@ mod tests {
         let a_info = info.get("crate_a").unwrap();
         let b_info = info.get("crate_b").unwrap();
 
-        assert_eq!(b_info.metrics.ce, 0);
-        assert_eq!(a_info.metrics.ca, 0);
+        assert_eq!(b_info.metrics.ce, 1);
+        assert_eq!(a_info.metrics.ca, 1);
         assert!(b_info
             .external_depends_on
             .get("main")
@@ -1082,8 +1084,8 @@ mod tests {
         let a_info = info.get("crate_a").unwrap();
         let b_info = info.get("crate_b").unwrap();
 
-        assert_eq!(b_info.metrics.ce, 0);
-        assert_eq!(a_info.metrics.ca, 0);
+        assert_eq!(b_info.metrics.ce, 1);
+        assert_eq!(a_info.metrics.ca, 1);
         assert!(b_info
             .external_depends_on
             .get("main")
@@ -1109,8 +1111,8 @@ mod tests {
         let a_info = info.get("crate_a").unwrap();
         let b_info = info.get("crate_b").unwrap();
 
-        assert_eq!(b_info.metrics.ce, 0);
-        assert_eq!(a_info.metrics.ca, 0);
+        assert_eq!(b_info.metrics.ce, 1);
+        assert_eq!(a_info.metrics.ca, 1);
         assert!(b_info
             .external_depends_on
             .get("main")
@@ -1136,8 +1138,8 @@ mod tests {
         let a_info = info.get("crate_a").unwrap();
         let b_info = info.get("crate_b").unwrap();
 
-        assert_eq!(b_info.metrics.ce, 0);
-        assert_eq!(a_info.metrics.ca, 0);
+        assert_eq!(b_info.metrics.ce, 1);
+        assert_eq!(a_info.metrics.ca, 1);
         assert!(b_info
             .external_depends_on
             .get("main")
@@ -1163,8 +1165,8 @@ mod tests {
         let a_info = info.get("crate_a").unwrap();
         let b_info = info.get("crate_b").unwrap();
 
-        assert_eq!(b_info.metrics.ce, 0);
-        assert_eq!(a_info.metrics.ca, 0);
+        assert_eq!(b_info.metrics.ce, 1);
+        assert_eq!(a_info.metrics.ca, 1);
         assert!(b_info
             .external_depends_on
             .get("main")
@@ -1190,8 +1192,8 @@ mod tests {
         let a_info = info.get("crate_a").unwrap();
         let b_info = info.get("crate_b").unwrap();
 
-        assert_eq!(b_info.metrics.ce, 0);
-        assert_eq!(a_info.metrics.ca, 0);
+        assert_eq!(b_info.metrics.ce, 1);
+        assert_eq!(a_info.metrics.ca, 1);
         assert!(b_info
             .external_depends_on
             .get("main")
@@ -1574,8 +1576,8 @@ mod tests {
         let a_info = info.get("crate_a").unwrap();
         let b_info = info.get("crate_b").unwrap();
 
-        assert_eq!(b_info.metrics.ce, 0);
-        assert_eq!(a_info.metrics.ca, 0);
+        assert_eq!(b_info.metrics.ce, 1);
+        assert_eq!(a_info.metrics.ca, 1);
 
         assert!(b_info
             .external_depends_on
@@ -1607,8 +1609,8 @@ mod tests {
         let a_info = info.get("crate_a").unwrap();
         let b_info = info.get("crate_b").unwrap();
 
-        assert_eq!(b_info.metrics.ce, 0);
-        assert_eq!(a_info.metrics.ca, 0);
+        assert_eq!(b_info.metrics.ce, 1);
+        assert_eq!(a_info.metrics.ca, 1);
 
         assert!(b_info
             .external_depends_on
@@ -2082,8 +2084,8 @@ mod tests {
         }
 
         let info = analyze_workspace_details(&crates);
-        assert_eq!(info["app"].metrics.ce, 0);
-        assert_eq!(info["dep"].metrics.ca, 0);
+        assert_eq!(info["app"].metrics.ce, 1);
+        assert_eq!(info["dep"].metrics.ca, 1);
         assert_eq!(info["app"].external_depends_on["main"]["dep"], ["Dep"]);
     }
 
@@ -2258,8 +2260,8 @@ mod tests {
         }
 
         let info = analyze_workspace_details(&crates);
-        assert_eq!(info["b"].metrics.ce, 0);
-        assert_eq!(info["a"].metrics.ca, 0);
+        assert_eq!(info["b"].metrics.ce, 1);
+        assert_eq!(info["a"].metrics.ca, 1);
         assert_eq!(info["b"].external_depends_on["main"]["a"], ["Cache"]);
     }
 
@@ -2305,8 +2307,8 @@ mod tests {
         }
 
         let info = analyze_workspace_details(&crates);
-        assert_eq!(info["app"].metrics.ce, 0);
-        assert_eq!(info["dep"].metrics.ca, 0);
+        assert_eq!(info["app"].metrics.ce, 1);
+        assert_eq!(info["dep"].metrics.ca, 1);
         assert_eq!(info["app"].external_depends_on["main"]["dep"], ["Dep"]);
     }
 
@@ -2383,8 +2385,8 @@ mod tests {
         let a_info = info.get("crate_a").unwrap();
         let b_info = info.get("crate_b").unwrap();
 
-        assert_eq!(b_info.metrics.ce, 0);
-        assert_eq!(a_info.metrics.ca, 0);
+        assert_eq!(b_info.metrics.ce, 1);
+        assert_eq!(a_info.metrics.ca, 1);
         assert_eq!(b_info.external_depends_on["bar"]["crate_a"], ["Foo"]);
     }
 
@@ -2524,7 +2526,7 @@ mod tests {
             .unwrap();
         let package = &metadata.packages[0];
         let metrics = analyze_package(package, &HashSet::new()).unwrap();
-        assert_eq!((metrics.n, metrics.r, metrics.ca, metrics.ce), (4, 3, 0, 0));
+        assert_eq!((metrics.n, metrics.r, metrics.ca, metrics.ce), (5, 3, 0, 0));
         let workspace =
             analyze_cargo_packages(&metadata, &[package], &EvaluationThresholds::default())
                 .unwrap();

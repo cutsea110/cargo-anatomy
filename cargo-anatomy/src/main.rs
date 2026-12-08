@@ -39,7 +39,7 @@ impl OutputFormat {
 
 #[derive(Clone, Copy, ValueEnum)]
 enum GraphKind {
-    /// Class-to-class coupling, with dependency edges when -a is set
+    /// Coupling among types and free functions, with dependency edges when -a is set
     Types,
     /// Resolved direct normal Cargo dependencies for the host
     Cargo,
@@ -91,11 +91,11 @@ fn read_config(path: &Path) -> Result<cargo_anatomy::Config, Box<dyn std::error:
 
 const METRICS_HELP: &[&str] = &[
     "Metrics:",
-    "  N  - number of classes",
-    "  R  - number of internal class relationships",
+    "  N  - number of types and free functions",
+    "  R  - number of internal relationships among types and free functions",
     "  H  - relational cohesion: (R + 1)/N",
-    "  Ca - afferent coupling: external classes depending on classes in this package",
-    "  Ce - efferent coupling: classes in this package depending on external classes",
+    "  Ca - afferent coupling: external types or free functions that use a counted definition here",
+    "  Ce - efferent coupling: types or free functions here that use a counted definition elsewhere",
     "  A  - abstraction: traits / N",
     "  I  - instability: Ce / (Ce + Ca)",
     "  D  - distance from main sequence: |A + I - 1| / sqrt(2)",
@@ -217,20 +217,20 @@ impl ExternalScope {
     }
 }
 
-/// Additional details emitted when `--show-types` is enabled.
+/// Additional details emitted with `-a`.
 #[derive(Clone, Serialize)]
 struct CrateDetails {
     /// Classification of the crate as workspace or external.
     kind: cargo_anatomy::CrateKind,
-    /// Types defined within the crate.
+    /// Types, free functions and macros defined within the crate.
     classes: Vec<cargo_anatomy::ClassInfo>,
     /// Internal dependency map.
     internal_depends_on: BTreeMap<String, Vec<String>>,
     /// Inverse of `internal_depends_on`.
     internal_depended_by: BTreeMap<String, Vec<String>>,
-    /// External dependencies keyed by crate and type.
+    /// External dependencies keyed by source symbol and destination crate.
     external_depends_on: BTreeMap<String, BTreeMap<String, Vec<String>>>,
-    /// External dependents keyed by crate and type.
+    /// External dependents keyed by target symbol and source crate.
     external_depended_by: BTreeMap<String, BTreeMap<String, Vec<String>>>,
 }
 

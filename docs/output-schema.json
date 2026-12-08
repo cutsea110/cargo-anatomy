@@ -16,12 +16,12 @@
     "Metrics": {
       "type": "object",
       "properties": {
-        "r": { "type": "integer", "description": "Number of internal class relationships" },
-        "n": { "type": "integer", "description": "Number of classes" },
+        "r": { "type": "integer", "description": "Number of internal relationships among types and free functions" },
+        "n": { "type": "integer", "description": "Number of types and free functions" },
         "h": { "type": "number", "description": "Relational cohesion" },
         "ca": { "type": "integer", "description": "Afferent coupling" },
         "ce": { "type": "integer", "description": "Efferent coupling" },
-        "a": { "type": "number", "description": "Abstraction" },
+        "a": { "type": "number", "description": "Ratio of traits to counted types and free functions" },
         "i": { "type": "number", "description": "Instability" },
         "d": { "type": "number", "description": "Distance from main sequence" },
         "d_prime": { "type": "number", "description": "Normalized distance from main sequence" }
@@ -42,7 +42,7 @@
     },
     "ClassKind": {
       "type": "string",
-      "enum": ["Struct", "Enum", "Trait", "TypeAlias", "Macro"]
+      "enum": ["Struct", "Enum", "Trait", "TypeAlias", "Function", "Macro"]
     },
     "ClassInfo": {
       "type": "object",

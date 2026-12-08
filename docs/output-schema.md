@@ -31,12 +31,12 @@ fallback platform.
 
 | Field   | Description |
 |---------|-------------|
-| `n`     | Number of classes (`struct`, `enum`, `trait` and `type` definitions). |
-| `r`     | Number of internal class relationships. Each unique reference from one class to another within the same crate counts once. |
+| `n`     | Number of `struct`, `enum`, `trait` and `type` definitions and free functions. |
+| `r`     | Number of distinct relationships between counted definitions in the same crate. |
 | `h`     | Relational cohesion, calculated as `(R + 1) / N`. |
-| `ca`    | Afferent coupling: distinct classes in other analyzed packages that depend on a class in this package. |
-| `ce`    | Efferent coupling: distinct classes in this package that depend on a class in another analyzed package. |
-| `a`     | Abstraction ratio: `abstract_classes / N`. |
+| `ca`    | Number of distinct counted definitions in other analyzed packages that depend on a counted definition here. |
+| `ce`    | Number of distinct counted definitions here that depend on a counted definition in another analyzed package. |
+| `a`     | Abstraction ratio, calculated as the number of traits divided by `N`. |
 | `i`     | Instability: `Ce / (Ce + Ca)`. |
 | `d`     | Distance from the main sequence: `|A + I - 1| / sqrt(2)`. |
 | `d_prime` | Normalized distance from the main sequence: `|A + I - 1|`. |
@@ -57,7 +57,7 @@ The results also include qualitative labels derived from the metrics:
 When running with `-a` a `details` object is emitted containing:
 
 - `kind` – either `Workspace` or `External`.
-- `classes` – list of class information objects.
+- `classes` – list of types, free functions and macros.
 - `internal_depends_on` – each source symbol and the symbols it depends on within its package.
 - `internal_depended_by` – each target symbol and the symbols in its package that depend on it.
 - `external_depends_on` – each source symbol and its dependencies grouped by destination crate.
@@ -65,9 +65,9 @@ When running with `-a` a `details` object is emitted containing:
 
 Each class object has a `name` and a `kind`. Names are qualified by module or
 target when needed to distinguish definitions. The `kind` is `Struct`, `Enum`,
-`Trait`, `TypeAlias` or `Macro`. The detail maps may also include functions,
-constants and statics. Relationships between the four class kinds listed under
-`n` are used to calculate `r`, `ca` and `ce`.
+`Trait`, `TypeAlias`, `Function` or `Macro`. The detail maps may also include
+constants and statics. The five kinds listed under `n` contribute to `r`, `ca`
+and `ce`. Method dependencies belong to the owning type.
 
 A dependency map identifies each package by the Rust crate name of its primary
 target. If multiple packages have the same crate name, the map key adds `@<package>`, with the

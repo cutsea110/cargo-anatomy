@@ -26,12 +26,11 @@ pub(crate) struct TargetInput<'a> {
 #[derive(Clone, Copy)]
 enum Kind {
     Class(ClassKind),
-    Function,
     Value,
 }
 
 impl Kind {
-    fn counts_as_class(self) -> bool {
+    fn is_type(self) -> bool {
         matches!(
             self,
             Self::Class(
@@ -40,10 +39,14 @@ impl Kind {
         )
     }
 
+    fn counts_as_class(self) -> bool {
+        matches!(self, Self::Class(kind) if !matches!(kind, ClassKind::Macro))
+    }
+
     fn namespace(self, namespace: Namespace) -> bool {
         match namespace {
             Namespace::Any => true,
-            Namespace::Type => self.counts_as_class(),
+            Namespace::Type => self.is_type(),
             Namespace::Value => !matches!(self, Self::Class(ClassKind::Macro)),
             Namespace::Macro => matches!(self, Self::Class(ClassKind::Macro)),
         }
@@ -320,7 +323,11 @@ impl<'ast> Visit<'ast> for Collect<'_> {
                 Kind::Class(ClassKind::TypeAlias),
                 public(&item.vis),
             )),
-            Item::Fn(item) => Some((&item.sig.ident, Kind::Function, public(&item.vis))),
+            Item::Fn(item) => Some((
+                &item.sig.ident,
+                Kind::Class(ClassKind::Function),
+                public(&item.vis),
+            )),
             Item::Const(item) => Some((&item.ident, Kind::Value, public(&item.vis))),
             Item::Static(item) => Some((&item.ident, Kind::Value, public(&item.vis))),
             Item::Macro(item) => item
@@ -500,9 +507,7 @@ impl Resolver<'_> {
             let scope = match binding {
                 Binding::Module(scope) => scope,
                 // Associated items and variants couple to the owning class.
-                Binding::Symbol(id) => {
-                    return self.0.symbols[id].kind.counts_as_class().then_some(binding)
-                }
+                Binding::Symbol(id) => return self.0.symbols[id].kind.is_type().then_some(binding),
             };
             let external = self.0.scopes[scope].root != from_root;
             if name == "super" && !external {
@@ -945,7 +950,7 @@ impl References<'_> {
                 }
                 self.resolver.0.symbols[target]
                     .kind
-                    .counts_as_class()
+                    .is_type()
                     .then_some(target)
             }
             syn::Expr::MethodCall(call) => {
