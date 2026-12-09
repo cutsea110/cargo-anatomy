@@ -109,14 +109,14 @@
       "description": "Instability against abstraction for every analyzed package, as -o svg draws it",
       "properties": {
         "x": { "type": "string", "enum": ["i"], "description": "Metric on the horizontal axis" },
-        "y": { "type": "string", "enum": ["a"], "description": "Metric on the vertical axis" },
+        "y": { "type": "string", "enum": ["a", "a_used"], "description": "Measure of abstraction on the vertical axis, selected with --scatter-y" },
         "distance": {
           "type": "object",
-          "description": "Statistics of the signed distance a + i - 1 over the workspace members",
+          "description": "Statistics of the signed distance y + x - 1 over the workspace members",
           "properties": {
             "n": { "type": "integer", "description": "Number of workspace members measured" },
             "mean": { "type": "number", "description": "Mean signed distance: negative leans to the zone of pain, positive to the zone of uselessness" },
-            "sigma": { "type": "number", "description": "Root mean square of the signed distance, the distance of the Z=1 lines from the main sequence" }
+            "sigma": { "type": "number", "description": "Standard deviation of the signed distance about mean; -o svg draws the Z=1 lines this far from the main sequence" }
           },
           "required": ["n", "mean", "sigma"],
           "additionalProperties": false
@@ -127,12 +127,12 @@
             "type": "object",
             "properties": {
               "number": { "type": "integer", "description": "Number of the point in the picture, from 1" },
-              "i": { "type": "number", "description": "Instability rounded to two decimals" },
-              "a": { "type": "number", "description": "Abstraction rounded to two decimals" },
-              "evaluation": { "type": "string", "enum": ["good", "balanced", "painful", "useless"] },
+              "x": { "type": "number", "description": "Instability rounded to two decimals" },
+              "y": { "type": "number", "description": "Abstraction as the vertical axis measures it, rounded to two decimals" },
+              "evaluation": { "type": "string", "enum": ["good", "balanced", "painful", "useless"], "description": "Evaluation of the distance |y + x - 1| with the distance thresholds" },
               "crates": { "type": "array", "items": { "type": "string" }, "description": "Packages at this point, sorted by name" }
             },
-            "required": ["number", "i", "a", "evaluation", "crates"],
+            "required": ["number", "x", "y", "evaluation", "crates"],
             "additionalProperties": false
           }
         }

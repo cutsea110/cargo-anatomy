@@ -62,11 +62,15 @@ is everything `-o svg` draws: the SVG output is made from this object alone.
 | Field | Description |
 |-------|-------------|
 | `x` | Metric on the horizontal axis, `i`. |
-| `y` | Metric on the vertical axis, `a`. |
+| `y` | Measure of abstraction on the vertical axis: `a`, or `a_used` with `--scatter-y a_used`. |
 | `distance` | How the workspace members lie around the main sequence, see below. |
-| `points` | One entry per place in the scatter, ordered by `i`, then `a`. |
+| `points` | One entry per place in the scatter, ordered by `x`, then `y`. |
 
-`distance` describes the signed distance `A + I - 1`, which is negative on the
+`--scatter-y` selects the whole object: the places, the evaluations and the
+statistics all follow the chosen measure, written `y` below. The `metrics` and
+`evaluation` of each crate are not affected.
+
+`distance` describes the signed distance `y + i - 1`, which is negative on the
 side of the zone of pain and positive on the side of the zone of uselessness.
 Only workspace members are measured, so `-x` does not change it.
 
@@ -74,16 +78,16 @@ Only workspace members are measured, so `-x` does not change it.
 |-------|-------------|
 | `n` | Number of workspace members measured. |
 | `mean` | Mean signed distance. It shows which side the workspace leans to. |
-| `sigma` | Root mean square of the signed distance. It is measured from the main sequence, not from `mean`, so a package with `d_prime` equal to `sigma` lies on a Z=1 line. |
+| `sigma` | Standard deviation of the signed distance about `mean`, with `n` as the divisor. `-o svg` uses it as the unit of the Z lines and draws them at `±sigma` and `±2 sigma` from the main sequence. |
 
-Each point stands for the analyzed packages, external ones included, whose `i`
-and `a` are equal to two decimals.
+Each point stands for the analyzed packages, external ones included, whose
+instability and abstraction are equal to two decimals.
 
 | Field | Description |
 |-------|-------------|
 | `number` | Number of the point in the picture, starting at 1. |
-| `i`, `a` | Instability and abstraction, rounded to two decimals. |
-| `evaluation` | The `d_prime` evaluation of the packages. If rounding joined packages with different evaluations, that of the package farthest from the main sequence. |
+| `x`, `y` | Instability and the chosen measure of abstraction, rounded to two decimals. |
+| `evaluation` | "good", "balanced", "painful" or "useless" for the distance `|y + i - 1|`, with the distance thresholds of the configuration. With `y` = `a` it is the `d_prime` evaluation of the packages. If rounding joined packages with different evaluations, that of the package farthest from the main sequence. |
 | `crates` | Names of the packages at the point, sorted. |
 
 ## Details Object
@@ -158,9 +162,9 @@ The following is a shortened example after running `cargo anatomy -a | jq`:
   "scatter": {
     "x": "i",
     "y": "a",
-    "distance": { "n": 1, "mean": 0.33, "sigma": 0.33 },
+    "distance": { "n": 1, "mean": 0.33, "sigma": 0.0 },
     "points": [
-      { "number": 1, "i": 1.0, "a": 0.33, "evaluation": "good", "crates": ["my_crate"] }
+      { "number": 1, "x": 1.0, "y": 0.33, "evaluation": "good", "crates": ["my_crate"] }
     ]
   },
   "warnings": {

@@ -291,24 +291,58 @@ struct OutputRoot {
     warnings: Warnings,
 }
 
+/// One package as the scatter places it, with abstraction measured as `y` says.
+fn scatter_sample<'a>(
+    name: &'a str,
+    detail: &CrateDetail,
+    y: scatter::Abstraction,
+    thresholds: &cargo_anatomy::EvaluationThresholds,
+) -> scatter::Sample<'a> {
+    let metrics = &detail.metrics;
+    let (abstraction, evaluation) = match y {
+        scatter::Abstraction::A => (metrics.a, detail.evaluation.d_prime.clone()),
+        scatter::Abstraction::AUsed => {
+            // Evaluate the distance this scatter shows, with the same thresholds.
+            let d_prime = (metrics.a_used + metrics.i - 1.0).abs();
+            let as_used = cargo_anatomy::Metrics {
+                a: metrics.a_used,
+                d: d_prime / 2f64.sqrt(),
+                d_prime,
+                ..metrics.clone()
+            };
+            let evaluation = cargo_anatomy::evaluate_metrics_with(&as_used, thresholds);
+            (metrics.a_used, evaluation.d_prime)
+        }
+    };
+    scatter::Sample {
+        name,
+        x: metrics.i,
+        y: abstraction,
+        evaluation,
+        kind: detail.kind,
+    }
+}
+
 fn emit_results(
     mut details: HashMap<String, CrateDetail>,
     name_map: &[(String, String)],
     cycles: Vec<Vec<String>>,
-    format: OutputFormat,
+    (format, scatter_y): (OutputFormat, scatter::Abstraction),
     include_details: bool,
     diagram_options: &diagram::Options<'_>,
     meta: Meta,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let scatter = scatter::build(name_map.iter().map(|(crate_name, package_name)| {
-        let detail = &details[crate_name];
-        scatter::Sample {
-            name: package_name,
-            metrics: &detail.metrics,
-            evaluation: &detail.evaluation.d_prime,
-            kind: detail.kind,
-        }
-    }));
+    let scatter = scatter::build(
+        scatter_y,
+        name_map.iter().map(|(crate_name, package_name)| {
+            scatter_sample(
+                package_name,
+                &details[crate_name],
+                scatter_y,
+                &meta.config.evaluation,
+            )
+        }),
+    );
     let crates = name_map
         .iter()
         .map(|(crate_name, package_name)| {
@@ -528,6 +562,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .default_value("types"),
         )
         .arg(
+            Arg::new("scatter-y")
+                .long("scatter-y")
+                .help("Measure of abstraction on the vertical axis of the scatter, in the scatter data of JSON and YAML and in -o svg")
+                .value_name("METRIC")
+                .value_parser(clap::value_parser!(scatter::Abstraction))
+                .default_value("a"),
+        )
+        .arg(
             Arg::new("config")
                 .short('c')
                 .long("config")
@@ -615,6 +657,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .collect();
     let format = *matches.get_one::<OutputFormat>("output").unwrap();
     let graph_kind = *matches.get_one::<GraphKind>("graph").unwrap();
+    let scatter_y = *matches
+        .get_one::<scatter::Abstraction>("scatter-y")
+        .unwrap();
     if !matches!(graph_kind, GraphKind::Types) && !matches!(format, OutputFormat::Diagram(_)) {
         return Err(cargo_anatomy::error_with_location(
             "--graph cargo and --graph symbols require -o dot or -o mermaid",
@@ -737,7 +782,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         details_map,
         &name_map,
         cycles,
-        format,
+        (format, scatter_y),
         include_details,
         &diagram::Options {
             graph,

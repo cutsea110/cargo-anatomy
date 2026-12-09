@@ -1,9 +1,48 @@
 //! The scatter of instability against abstraction: its data, which is part of
 //! the JSON and YAML output, and the SVG drawn from that data alone.
-use cargo_anatomy::{CrateKind, DistanceEval, Metrics};
+use cargo_anatomy::{CrateKind, DistanceEval};
+use clap::ValueEnum;
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::fmt::Write;
+
+/// The measure of abstraction on the vertical axis.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, ValueEnum)]
+pub(crate) enum Abstraction {
+    /// Abstraction a package offers: traits / N
+    #[serde(rename = "a")]
+    #[value(name = "a")]
+    A,
+    /// Abstraction as dependents use it: incoming dependencies on traits / all incoming
+    #[serde(rename = "a_used")]
+    #[value(name = "a_used", alias = "a-used")]
+    AUsed,
+}
+
+impl Abstraction {
+    fn symbol(self) -> &'static str {
+        match self {
+            Self::A => "A",
+            Self::AUsed => "A_used",
+        }
+    }
+
+    fn title(self) -> &'static str {
+        match self {
+            Self::A => "Instability and abstraction of each package",
+            Self::AUsed => "Instability and abstraction as used of each package",
+        }
+    }
+
+    fn axis(self) -> &'static str {
+        match self {
+            Self::A => "Abstraction A = traits / N",
+            Self::AUsed => {
+                "Abstraction as used A_used = incoming dependencies on traits / all incoming"
+            }
+        }
+    }
+}
 
 /// Everything the scatter shows. `svg` reads nothing else.
 #[derive(Serialize)]
@@ -11,14 +50,14 @@ pub(crate) struct Scatter {
     /// The metric on the horizontal axis.
     x: &'static str,
     /// The metric on the vertical axis.
-    y: &'static str,
+    y: Abstraction,
     /// How the workspace members lie around the main sequence.
     distance: Distance,
     /// The analyzed packages, one point per place.
     points: Vec<Point>,
 }
 
-/// Statistics of the signed distance `a + i - 1` over the workspace members.
+/// Statistics of the signed distance `y + x - 1` over the workspace members.
 #[derive(Serialize)]
 struct Distance {
     /// Number of workspace members measured.
@@ -26,8 +65,8 @@ struct Distance {
     /// Mean signed distance: below zero leans to the zone of pain, above to
     /// the zone of uselessness.
     mean: f64,
-    /// Root mean square of the signed distance, so it is measured from the
-    /// main sequence and is the distance of the Z=1 lines.
+    /// Standard deviation of the signed distance about `mean`. The Z=1 lines
+    /// lie this far from the main sequence.
     sigma: f64,
 }
 
@@ -37,9 +76,9 @@ struct Point {
     /// Number of the point in the picture, from 1.
     number: usize,
     /// Instability, rounded to two decimals.
-    i: f64,
-    /// Abstraction, rounded to two decimals.
-    a: f64,
+    x: f64,
+    /// Abstraction as the vertical axis measures it, rounded to two decimals.
+    y: f64,
     /// Evaluation of the distance; of the farthest package when they differ.
     evaluation: DistanceEval,
     /// Names of the packages at this point, sorted.
@@ -49,44 +88,54 @@ struct Point {
 /// One analyzed package as the scatter needs it.
 pub(crate) struct Sample<'a> {
     pub(crate) name: &'a str,
-    pub(crate) metrics: &'a Metrics,
-    pub(crate) evaluation: &'a DistanceEval,
+    /// Instability.
+    pub(crate) x: f64,
+    /// Abstraction as the vertical axis measures it.
+    pub(crate) y: f64,
+    /// Evaluation of the distance `|y + x - 1|`.
+    pub(crate) evaluation: DistanceEval,
     pub(crate) kind: CrateKind,
 }
 
-pub(crate) fn build<'a>(samples: impl IntoIterator<Item = Sample<'a>>) -> Scatter {
+impl Sample<'_> {
+    fn signed(&self) -> f64 {
+        self.y + self.x - 1.0
+    }
+}
+
+pub(crate) fn build<'a>(y: Abstraction, samples: impl IntoIterator<Item = Sample<'a>>) -> Scatter {
     let mut places: BTreeMap<(i64, i64), Vec<Sample<'a>>> = BTreeMap::new();
     let (mut n, mut sum, mut squares) = (0usize, 0.0, 0.0);
     for sample in samples {
-        let metrics = sample.metrics;
         if sample.kind == CrateKind::Workspace {
-            let signed = metrics.a + metrics.i - 1.0;
+            let signed = sample.signed();
             n += 1;
             sum += signed;
             squares += signed * signed;
         }
         let place = (
-            (metrics.i * 100.0).round() as i64,
-            (metrics.a * 100.0).round() as i64,
+            (sample.x * 100.0).round() as i64,
+            (sample.y * 100.0).round() as i64,
         );
         places.entry(place).or_default().push(sample);
     }
     let count = n.max(1) as f64;
+    let mean = sum / count;
     let points = places
         .into_iter()
         .enumerate()
-        .map(|(index, ((i, a), members))| {
+        .map(|(index, ((px, py), members))| {
             let farthest = members
                 .iter()
-                .max_by(|l, r| l.metrics.d_prime.total_cmp(&r.metrics.d_prime))
+                .max_by(|l, r| l.signed().abs().total_cmp(&r.signed().abs()))
                 .expect("a place holds at least one package");
             let evaluation = farthest.evaluation.clone();
             let mut crates: Vec<String> = members.iter().map(|m| m.name.to_string()).collect();
             crates.sort();
             Point {
                 number: index + 1,
-                i: i as f64 / 100.0,
-                a: a as f64 / 100.0,
+                x: px as f64 / 100.0,
+                y: py as f64 / 100.0,
                 evaluation,
                 crates,
             }
@@ -94,11 +143,11 @@ pub(crate) fn build<'a>(samples: impl IntoIterator<Item = Sample<'a>>) -> Scatte
         .collect();
     Scatter {
         x: "i",
-        y: "a",
+        y,
         distance: Distance {
             n,
-            mean: sum / count,
-            sigma: (squares / count).sqrt(),
+            mean,
+            sigma: (squares / count - mean * mean).max(0.0).sqrt(),
         },
         points,
     }
@@ -209,14 +258,14 @@ fn place_labels(points: &[Point]) -> Vec<(f64, f64, bool)> {
     let mut taken: Vec<Rect> = points
         .iter()
         .map(|point| {
-            let (x, y) = px(point.i, point.a);
+            let (x, y) = px(point.x, point.y);
             let r = radius(point) + 2.0;
             (x - r, y - r, x + r, y + r)
         })
         .collect();
     let mut placed = Vec::with_capacity(points.len());
     for point in points {
-        let (x, y) = px(point.i, point.a);
+        let (x, y) = px(point.x, point.y);
         let r = radius(point);
         let (w, h) = (6.2 * point.number.to_string().len() as f64 + 2.0, 11.0);
         let rect = |cx: f64, cy: f64| (cx - w / 2.0, cy - h / 2.0, cx + w / 2.0, cy + h / 2.0);
@@ -276,6 +325,7 @@ fn key_columns(points: &[Point]) -> Vec<Vec<(Option<usize>, &str)>> {
 /// Draws the scatter as a standalone SVG document.
 pub(crate) fn svg(scatter: &Scatter) -> String {
     let points = &scatter.points;
+    let (title, symbol) = (scatter.y.title(), scatter.y.symbol());
     let labels = place_labels(points);
     let columns = key_columns(points);
     let number_width = CHAR * points.len().to_string().len() as f64 + 8.0;
@@ -296,7 +346,7 @@ pub(crate) fn svg(scatter: &Scatter) -> String {
     let mut o = String::new();
     let _ = writeln!(
         o,
-        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width:.0} {height:.0}" width="{width:.0}" height="{height:.0}" role="img" aria-label="Instability and abstraction of each package" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif">"#
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width:.0} {height:.0}" width="{width:.0}" height="{height:.0}" role="img" aria-label="{title}" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif">"#
     );
     let _ = writeln!(
         o,
@@ -304,7 +354,7 @@ pub(crate) fn svg(scatter: &Scatter) -> String {
     );
     let _ = writeln!(
         o,
-        r#"<text fill="{INK}" font-size="14" font-weight="600" x="{LEFT}" y="24">Instability and abstraction of each package</text>"#
+        r#"<text fill="{INK}" font-size="14" font-weight="600" x="{LEFT}" y="24">{title}</text>"#
     );
     for tick in (0..=10).step_by(2) {
         let v = tick as f64 / 10.0;
@@ -339,38 +389,54 @@ pub(crate) fn svg(scatter: &Scatter) -> String {
         o,
         r##"<line stroke="#6b6b6b" stroke-width="1.5" x1="{x0}" y1="{y0}" x2="{x1}" y2="{y1}"/>"##
     );
-    // Control limits: lines Z times sigma off the main sequence.
-    let sigma = scatter.distance.sigma;
-    for z in [1.0, 2.0] {
-        for k in [z * sigma, -z * sigma] {
-            if !(0.02 < k.abs() && k.abs() < 0.98) {
-                continue;
-            }
-            // A = 1 - I + k, cut to the square.
-            let ((xa, ya), (xb, yb)) = if k > 0.0 {
-                (px(k, 1.0), px(1.0, k))
-            } else {
-                (px(0.0, 1.0 + k), px(1.0 + k, 0.0))
-            };
-            let dash = if z == 1.0 { "6 4" } else { "2 4" };
-            let _ = writeln!(
-                o,
-                r#"<line stroke="{LINE}" stroke-dasharray="{dash}" x1="{xa:.1}" y1="{ya:.1}" x2="{xb:.1}" y2="{yb:.1}"/>"#
-            );
-            let (dx, dy, sign) = if k < 0.0 {
-                (12.0, 4.0, "−")
-            } else {
-                (2.0, 24.0, "+")
-            };
-            let _ = writeln!(
-                o,
-                r#"<text fill="{INK2}" font-size="10" transform="translate({:.1} {:.1}) rotate(45)">Z={sign}{z:.0}</text>"#,
-                xa + dx,
-                ya + dy
-            );
+    // Control limits Z times sigma off the main sequence. A line on the main
+    // sequence or outside the plot is left out.
+    let (mean, sigma) = (scatter.distance.mean, scatter.distance.sigma);
+    let lines = [
+        (sigma, "6 4", "Z=+1"),
+        (-sigma, "6 4", "Z=−1"),
+        (2.0 * sigma, "2 4", "Z=+2"),
+        (-2.0 * sigma, "2 4", "Z=−2"),
+    ];
+    // Where the lines below the main sequence meet the left edge, with their labels.
+    let mut left_ends = Vec::new();
+    for (k, dash, text) in lines {
+        if !(0.02 < k.abs() && k.abs() < 0.98) {
+            continue;
         }
+        if k < 0.0 {
+            left_ends.push(1.0 + k);
+        }
+        // A = 1 - I + k, cut to the square.
+        let ((xa, ya), (xb, yb)) = if k > 0.0 {
+            (px(k, 1.0), px(1.0, k))
+        } else {
+            (px(0.0, 1.0 + k), px(1.0 + k, 0.0))
+        };
+        let _ = writeln!(
+            o,
+            r#"<line stroke="{LINE}" stroke-dasharray="{dash}" x1="{xa:.1}" y1="{ya:.1}" x2="{xb:.1}" y2="{yb:.1}"/>"#
+        );
+        let (dx, dy) = if k > 0.0 { (2.0, 24.0) } else { (12.0, 4.0) };
+        let _ = writeln!(
+            o,
+            r#"<text fill="{INK2}" font-size="10" transform="translate({:.1} {:.1}) rotate(45)">{text}</text>"#,
+            xa + dx,
+            ya + dy
+        );
     }
-    let (zx, zy) = px(0.02, 0.56);
+    // Keep the zone's name off the line labels on the left edge.
+    let clearance = |a: f64| {
+        left_ends
+            .iter()
+            .map(|end| (end - a).abs())
+            .fold(f64::INFINITY, f64::min)
+    };
+    let pain = [0.56, 0.66, 0.46, 0.76, 0.36]
+        .into_iter()
+        .find(|&a| clearance(a) > 0.06)
+        .unwrap_or(0.56);
+    let (zx, zy) = px(0.02, pain);
     let _ = writeln!(
         o,
         r#"<text fill="{LINE}" font-size="11" x="{zx:.1}" y="{zy:.1}">↙ Zone of Pain</text>"#
@@ -388,24 +454,25 @@ pub(crate) fn svg(scatter: &Scatter) -> String {
     );
     let _ = writeln!(
         o,
-        r#"<text fill="{INK}" font-size="12" text-anchor="middle" transform="translate(18 {:.1}) rotate(-90)">Abstraction A = traits / N</text>"#,
-        TOP + PLOT / 2.0
+        r#"<text fill="{INK}" font-size="12" text-anchor="middle" transform="translate(18 {:.1}) rotate(-90)">{}</text>"#,
+        TOP + PLOT / 2.0,
+        scatter.y.axis()
     );
     // Draw the big (shared) points first, so a small one beside them stays on top.
     let mut order: Vec<usize> = (0..points.len()).collect();
     order.sort_by_key(|&index| std::cmp::Reverse(points[index].crates.len()));
     for index in order {
         let point = &points[index];
-        let (x, y) = px(point.i, point.a);
+        let (x, y) = px(point.x, point.y);
         let (lx, ly, far) = labels[index];
         let names: Vec<String> = point.crates.iter().map(|name| escape(name)).collect();
         let _ = writeln!(
             o,
-            "<g>\n<title>{}: {}\nI={:.2} A={:.2} {}</title>",
+            "<g>\n<title>{}: {}\nI={:.2} {symbol}={:.2} {}</title>",
             point.number,
             names.join(", "),
-            point.i,
-            point.a,
+            point.x,
+            point.y,
             label(&point.evaluation)
         );
         if far {
@@ -430,9 +497,13 @@ pub(crate) fn svg(scatter: &Scatter) -> String {
     let mut ly = TOP + 12.0;
     let _ = writeln!(
         o,
-        r#"<text fill="{INK2}" font-size="11" x="{:.1}" y="{:.1}">D′ evaluation</text>"#,
+        r#"<text fill="{INK2}" font-size="11" x="{:.1}" y="{:.1}">{}</text>"#,
         lx - 6.0,
-        ly
+        ly,
+        match scatter.y {
+            Abstraction::A => "D′ evaluation".to_string(),
+            Abstraction::AUsed => format!("D′ evaluation with {symbol}"),
+        }
     );
     ly += 18.0;
     for evaluation in [
@@ -455,7 +526,7 @@ pub(crate) fn svg(scatter: &Scatter) -> String {
     for (dash, text) in [
         (
             r##"stroke="#6b6b6b" stroke-width="1.5""##.to_string(),
-            "main sequence (A + I = 1)".to_string(),
+            format!("main sequence ({symbol} + I = 1)"),
         ),
         (
             format!(r#"stroke="{LINE}" stroke-dasharray="6 4""#),
@@ -482,13 +553,14 @@ pub(crate) fn svg(scatter: &Scatter) -> String {
     }
     ly += 12.0;
     for text in [
-        "σ: root mean square of A + I − 1".to_string(),
+        format!("σ: standard deviation of {symbol} + I − 1"),
         format!(
             "over {} workspace package{}",
             scatter.distance.n,
             if scatter.distance.n == 1 { "" } else { "s" }
         ),
-        format!("mean of A + I − 1: {:+.2}", scatter.distance.mean),
+        format!("mean {mean:+.2}; Z lines are placed"),
+        "from the main sequence".to_string(),
         String::new(),
         "A larger mark is several".to_string(),
         "packages at one place.".to_string(),
@@ -526,32 +598,42 @@ pub(crate) fn svg(scatter: &Scatter) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{build, key_columns, place_labels, svg, Sample, Scatter, PLOT, ROW};
-    use cargo_anatomy::{CrateKind, DistanceEval, Metrics};
+    use super::{build, key_columns, place_labels, svg, Abstraction, Sample, Scatter, PLOT, ROW};
+    use cargo_anatomy::{CrateKind, DistanceEval};
 
-    fn metrics(i: f64, a: f64) -> Metrics {
-        Metrics {
-            r: 0,
-            n: 1,
-            h: 1.0,
-            ca: 0,
-            ce: 0,
-            a,
-            a_used: a,
-            i,
-            d: (a + i - 1.0).abs() / 2f64.sqrt(),
-            d_prime: (a + i - 1.0).abs(),
-        }
+    fn scatter_of(y: Abstraction, crates: &[(&str, f64, f64, DistanceEval, CrateKind)]) -> Scatter {
+        build(
+            y,
+            crates.iter().map(|c| Sample {
+                name: c.0,
+                x: c.1,
+                y: c.2,
+                evaluation: c.3.clone(),
+                kind: c.4,
+            }),
+        )
     }
 
     fn scatter(crates: &[(&str, f64, f64, DistanceEval, CrateKind)]) -> Scatter {
-        let all: Vec<Metrics> = crates.iter().map(|c| metrics(c.1, c.2)).collect();
-        build(crates.iter().zip(&all).map(|(c, metrics)| Sample {
-            name: c.0,
-            metrics,
-            evaluation: &c.3,
-            kind: c.4,
-        }))
+        scatter_of(Abstraction::A, crates)
+    }
+
+    #[test]
+    fn a_used_scatter_names_its_measure() {
+        let s = scatter_of(
+            Abstraction::AUsed,
+            &[("p", 0.25, 0.5, DistanceEval::Good, CrateKind::Workspace)],
+        );
+        assert_eq!(s.y, Abstraction::AUsed);
+        assert_eq!(serde_json::to_value(&s).unwrap()["y"], "a_used");
+        let out = svg(&s);
+        assert!(out.contains(">Instability and abstraction as used of each package<"));
+        assert!(out.contains("A_used = incoming dependencies on traits / all incoming"));
+        assert!(out.contains("I=0.25 A_used=0.50 good"));
+        assert!(out.contains("main sequence (A_used + I = 1)"));
+        assert!(out.contains("σ: standard deviation of A_used + I − 1"));
+        assert!(out.contains("D′ evaluation with A_used"));
+        assert!(!out.contains("traits / N"));
     }
 
     #[test]
@@ -562,9 +644,9 @@ mod tests {
             ("a", 0.999, 0.001, DistanceEval::Good, CrateKind::Workspace),
         ]);
         assert_eq!(s.points.len(), 2);
-        assert_eq!((s.points[0].number, s.points[0].i), (1, 0.0));
+        assert_eq!((s.points[0].number, s.points[0].x), (1, 0.0));
         assert_eq!(s.points[0].crates, ["c"]);
-        assert_eq!((s.points[1].number, s.points[1].i), (2, 1.0));
+        assert_eq!((s.points[1].number, s.points[1].x), (2, 1.0));
         assert_eq!(s.points[1].crates, ["a", "b"]);
     }
 
@@ -591,7 +673,7 @@ mod tests {
     }
 
     #[test]
-    fn sigma_is_measured_from_the_main_sequence_over_workspace_members() {
+    fn sigma_is_the_deviation_about_the_mean_over_workspace_members() {
         let s = scatter(&[
             (
                 "pain",
@@ -611,7 +693,7 @@ mod tests {
         ]);
         assert_eq!(s.distance.n, 2);
         assert!((s.distance.mean + 0.75).abs() < 1e-9);
-        assert!((s.distance.sigma - (0.625f64).sqrt()).abs() < 1e-9);
+        assert!((s.distance.sigma - 0.25).abs() < 1e-9);
         // The external package is still drawn.
         assert_eq!(s.points.len(), 3);
     }
@@ -650,10 +732,12 @@ mod tests {
             ("use", 1.0, 1.0, DistanceEval::Useless, CrateKind::Workspace),
         ]);
         let out = svg(&s);
-        // sigma = sqrt((1 + 0 + 0.25 + 1) / 4) = 0.75: Z=1 is drawn, Z=2 is outside the square.
-        assert!(out.contains("Z=±1 (σ = 0.75)"));
+        // Signed distances -1, 0, -0.5, 1: mean -0.125, sigma 0.74. The Z=1
+        // lines are drawn; both Z=2 lines are outside the square.
+        assert!(out.contains("mean -0.12; Z lines are placed"));
+        assert!(out.contains("Z=±1 (σ = 0.74)"));
         assert!(out.contains(">Z=+1<") && out.contains(">Z=−1<"));
-        assert!(!out.contains(">Z=+2<"));
+        assert!(!out.contains(">Z=+2<") && !out.contains(">Z=−2<"));
         assert!(out.contains("a&lt;b&gt;&amp;&quot;c"));
         assert!(!out.contains("a<b>"));
         assert!(out.contains("over 4 workspace packages"));
@@ -677,13 +761,16 @@ mod tests {
             .flat_map(|x| (0..30).map(move |y| (x, y)))
             .map(|(x, y)| (format!("c{x}_{y}"), x as f64 * 0.01, y as f64 * 0.01))
             .collect();
-        let all: Vec<Metrics> = crates.iter().map(|c| metrics(c.1, c.2)).collect();
-        let s = build(crates.iter().zip(&all).map(|(c, metrics)| Sample {
-            name: &c.0,
-            metrics,
-            evaluation: &DistanceEval::Painful,
-            kind: CrateKind::Workspace,
-        }));
+        let s = build(
+            Abstraction::A,
+            crates.iter().map(|c| Sample {
+                name: &c.0,
+                x: c.1,
+                y: c.2,
+                evaluation: DistanceEval::Painful,
+                kind: CrateKind::Workspace,
+            }),
+        );
         let labels = place_labels(&s.points);
         assert_eq!(labels.len(), 900);
         assert!(

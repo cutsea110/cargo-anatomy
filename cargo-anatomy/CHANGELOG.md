@@ -6,8 +6,9 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
-- Add `-o svg`, which draws the scatter of instability against abstraction as a standalone SVG image: one numbered mark per place with a key that names its packages, the main sequence, the `D'` evaluation as the shape and colour of each mark, and control limits at Z=±1 and Z=±2.
-- Add the `scatter` object to the JSON and YAML output. It holds everything `-o svg` draws: the points with their packages and evaluation, and the mean and root mean square (`sigma`) of the signed distance `A + I - 1` over the workspace members. `sigma` is measured from the main sequence, so it is the distance of the Z=1 lines.
+- Add `-o svg`, which draws the scatter of instability against abstraction as a standalone SVG image: one numbered mark per place with a key that names its packages, the main sequence, the `D'` evaluation as the shape and colour of each mark, and control limits at Z=±1 and Z=±2 around the main sequence.
+- Add the `scatter` object to the JSON and YAML output. It holds everything `-o svg` draws: the points with their packages and evaluation, and the mean and standard deviation (`sigma`) of the signed distance `A + I - 1` over the workspace members. The Z=1 lines lie `sigma` from the main sequence.
+- Add `--scatter-y <a|a_used>` to choose the measure of abstraction on the vertical axis of the scatter, in the `scatter` object and in `-o svg`. With `a_used`, the places, the statistics and the evaluation of each point follow the distance `|A used + I - 1|`. The default is `a`.
 
 ### Changed
 

@@ -2978,8 +2978,8 @@ fn json_and_yaml_include_scatter_data() {
     assert_eq!(
         scatter["points"],
         serde_json::json!([
-            { "number": 1, "i": 0.0, "a": 0.5, "evaluation": "balanced", "crates": ["lib"] },
-            { "number": 2, "i": 1.0, "a": 0.0, "evaluation": "good", "crates": ["app", "tool"] },
+            { "number": 1, "x": 0.0, "y": 0.5, "evaluation": "balanced", "crates": ["lib"] },
+            { "number": 2, "x": 1.0, "y": 0.0, "evaluation": "good", "crates": ["app", "tool"] },
         ])
     );
     // Signed distances: lib -0.5, app 0, tool 0.
@@ -2987,7 +2987,7 @@ fn json_and_yaml_include_scatter_data() {
     let mean = scatter["distance"]["mean"].as_f64().unwrap();
     let sigma = scatter["distance"]["sigma"].as_f64().unwrap();
     assert!((mean + 0.5 / 3.0).abs() < 1e-9);
-    assert!((sigma - (0.25f64 / 3.0).sqrt()).abs() < 1e-9);
+    assert!((sigma - (0.25f64 / 3.0 - 0.25 / 9.0).sqrt()).abs() < 1e-9);
 
     let yaml = cargo_bin_cmd!("cargo-anatomy")
         .args(["-o", "yaml"])
@@ -3020,9 +3020,9 @@ fn outputs_svg_scatter_of_the_same_data() {
     assert_eq!(svg.matches("<text").count(), svg.matches("</text>").count());
     assert!(svg.contains("<title>1: lib\nI=0.00 A=0.50 balanced</title>"));
     assert!(svg.contains("<title>2: app, tool\nI=1.00 A=0.00 good</title>"));
-    assert!(svg.contains("Z=±1 (σ = 0.29)"));
+    assert!(svg.contains("Z=±1 (σ = 0.24)"));
     assert!(svg.contains("over 3 workspace packages"));
-    assert!(svg.contains("mean of A + I − 1: -0.17"));
+    assert!(svg.contains("mean -0.17; Z lines are placed"));
     for name in [">lib<", ">app<", ">tool<"] {
         assert!(svg.contains(name), "the key names {name}");
     }
@@ -3099,4 +3099,75 @@ fn svg_rejects_diagram_only_options() {
             .clone();
         assert!(String::from_utf8_lossy(&out).contains(message), "{args:?}");
     }
+}
+
+#[test]
+fn scatter_y_selects_abstraction_as_used() {
+    // lib offers one trait among three definitions (A = 0.33), but its only
+    // dependent holds on to the trait (A_used = 1).
+    let dir = create_workspace(&[
+        (
+            "app",
+            "use lib::Shape; pub struct App; impl Shape for App {}\n",
+        ),
+        (
+            "lib",
+            "pub trait Shape {}\npub struct Circle;\npub struct Square;\n",
+        ),
+    ]);
+    add_dependency(dir.path(), "app", "lib");
+    let scatter = |args: &[&str]| -> serde_json::Value {
+        let out = cargo_bin_cmd!("cargo-anatomy")
+            .args(args)
+            .current_dir(dir.path())
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone();
+        serde_json::from_slice::<serde_json::Value>(&out).unwrap()["scatter"].clone()
+    };
+
+    let offered = scatter(&["--scatter-y", "a"]);
+    assert_eq!(offered, scatter(&[]));
+    assert_eq!(offered["y"], "a");
+    assert_eq!(
+        offered["points"][0],
+        serde_json::json!({ "number": 1, "x": 0.0, "y": 0.33, "evaluation": "painful", "crates": ["lib"] })
+    );
+
+    let used = scatter(&["--scatter-y", "a_used"]);
+    assert_eq!(used["y"], "a_used");
+    assert_eq!(
+        used["points"],
+        serde_json::json!([
+            { "number": 1, "x": 0.0, "y": 1.0, "evaluation": "good", "crates": ["lib"] },
+            { "number": 2, "x": 1.0, "y": 0.0, "evaluation": "good", "crates": ["app"] },
+        ])
+    );
+    assert_eq!(used["distance"]["mean"], 0.0);
+    assert_eq!(used["distance"]["sigma"], 0.0);
+    assert_eq!(used, scatter(&["--scatter-y", "a-used"]));
+
+    let svg = cargo_bin_cmd!("cargo-anatomy")
+        .args(["-o", "svg", "--scatter-y", "a_used"])
+        .current_dir(dir.path())
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let svg = String::from_utf8_lossy(&svg);
+    assert!(svg.contains("<title>1: lib\nI=0.00 A_used=1.00 good</title>"));
+    assert!(svg.contains("main sequence (A_used + I = 1)"));
+
+    let err = cargo_bin_cmd!("cargo-anatomy")
+        .args(["--scatter-y", "i"])
+        .current_dir(dir.path())
+        .assert()
+        .failure()
+        .get_output()
+        .stderr
+        .clone();
+    assert!(String::from_utf8_lossy(&err).contains("possible values: a, a_used"));
 }

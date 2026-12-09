@@ -88,6 +88,8 @@ cargo anatomy -o mermaid
 cargo anatomy -a -o mermaid --focus my-crate
 # Draw the scatter of instability against abstraction as an SVG image
 cargo anatomy -o svg > scatter.svg
+# The same with abstraction as dependents use it on the vertical axis
+cargo anatomy -o svg --scatter-y a_used > scatter-used.svg
 
 # Fail if metrics violate thresholds (experimental)
 cargo anatomy --h-lt 1.1 --d-prime-ge 0.9
@@ -191,18 +193,27 @@ sequence `A + I = 1` as the diagonal. The image is a standalone SVG file.
 - The shape and colour of a mark give the **D'** evaluation: good, balanced,
   painful or useless.
 - Dashed lines mark Z=±1 and Z=±2: they lie one and two σ from the main
-  sequence, where σ is the root mean square of the signed distance `A + I - 1`
-  over the workspace members. σ is measured from the main sequence rather than
-  from the mean, so it reads as the typical distance of a package. The mean is
-  printed beside it and shows whether the workspace leans to the zone of pain
-  (negative) or the zone of uselessness (positive). A line that would fall
-  outside the plot is not drawn.
+  sequence, where σ is the standard deviation of the signed distance
+  `A + I - 1` over the workspace members. The lines give a sense of where the
+  zone of pain and the zone of uselessness begin for this workspace. A line
+  that would fall outside the plot, or onto the main sequence, is not drawn.
+- The legend also gives the mean of the signed distance, which shows whether
+  the workspace leans to the zone of pain (negative) or the zone of
+  uselessness (positive). σ measures the spread about that mean, while the
+  lines are placed from the main sequence.
 - With `-x`, external packages are drawn too, but σ and the mean still cover
   workspace members only.
 
+`--scatter-y a_used` puts **A used** on the vertical axis in place of **A**.
+The places, the mean, σ and the evaluation of each mark then follow the
+distance `|A used + I - 1|`, judged with the same distance thresholds. This
+shows how the packages lie when abstraction is measured by what their
+dependents hold on to. The metrics and evaluations of the crates elsewhere in
+the output keep using **A**.
+
 The picture is drawn from the `scatter` object of the JSON and YAML output and
 from nothing else, so the same numbers, places and statistics are available to
-other tools. `--graph cargo`, `--graph symbols` and `--focus` are rejected with
+other tools, and `--scatter-y` selects that object in every format. `--graph cargo`, `--graph symbols` and `--focus` are rejected with
 `-o svg`, and `--show-types-crates` has no effect on it.
 
 ### Source and dependency resolution
@@ -294,9 +305,9 @@ See [docs/output-schema.md](https://github.com/cutsea110/cargo-anatomy/blob/main
   "scatter": {
     "x": "i",
     "y": "a",
-    "distance": { "n": 1, "mean": 0.33, "sigma": 0.33 },
+    "distance": { "n": 1, "mean": 0.33, "sigma": 0.0 },
     "points": [
-      { "number": 1, "i": 1.0, "a": 0.33, "evaluation": "good", "crates": ["my_crate"] }
+      { "number": 1, "x": 1.0, "y": 0.33, "evaluation": "good", "crates": ["my_crate"] }
     ]
   },
   "warnings": {
