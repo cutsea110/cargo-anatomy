@@ -2945,3 +2945,158 @@ fn rejects_focus_without_a_diagram_edges_or_known_crates() {
         assert_contains(&result.get_output().stderr, message);
     }
 }
+
+fn scatter_workspace() -> tempfile::TempDir {
+    // app (I=1, A=0) and lib (I=0, A=0.5) with one more concrete leaf beside app.
+    let dir = create_workspace(&[
+        (
+            "app",
+            "use lib::Shape; pub struct App; impl Shape for App {}\n",
+        ),
+        ("lib", "pub trait Shape {}\npub struct Circle;\n"),
+        ("tool", "use lib::Circle; pub struct Tool { c: Circle }\n"),
+    ]);
+    add_dependency(dir.path(), "app", "lib");
+    add_dependency(dir.path(), "tool", "lib");
+    dir
+}
+
+#[test]
+fn json_and_yaml_include_scatter_data() {
+    let dir = scatter_workspace();
+    let out = cargo_bin_cmd!("cargo-anatomy")
+        .current_dir(dir.path())
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    let scatter = &v["scatter"];
+    assert_eq!(scatter["x"], "i");
+    assert_eq!(scatter["y"], "a");
+    assert_eq!(
+        scatter["points"],
+        serde_json::json!([
+            { "number": 1, "i": 0.0, "a": 0.5, "evaluation": "balanced", "crates": ["lib"] },
+            { "number": 2, "i": 1.0, "a": 0.0, "evaluation": "good", "crates": ["app", "tool"] },
+        ])
+    );
+    // Signed distances: lib -0.5, app 0, tool 0.
+    assert_eq!(scatter["distance"]["n"], 3);
+    let mean = scatter["distance"]["mean"].as_f64().unwrap();
+    let sigma = scatter["distance"]["sigma"].as_f64().unwrap();
+    assert!((mean + 0.5 / 3.0).abs() < 1e-9);
+    assert!((sigma - (0.25f64 / 3.0).sqrt()).abs() < 1e-9);
+
+    let yaml = cargo_bin_cmd!("cargo-anatomy")
+        .args(["-o", "yaml"])
+        .current_dir(dir.path())
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let yaml = String::from_utf8_lossy(&yaml);
+    assert!(yaml.contains("scatter:\n  x: i\n  y: a\n  distance:\n    n: 3\n"));
+}
+
+#[test]
+fn outputs_svg_scatter_of_the_same_data() {
+    let dir = scatter_workspace();
+    let out = cargo_bin_cmd!("cargo-anatomy")
+        .args(["-o", "svg"])
+        .current_dir(dir.path())
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let svg = String::from_utf8_lossy(&out);
+    assert!(svg.starts_with("<svg xmlns=\"http://www.w3.org/2000/svg\""));
+    assert!(svg.trim_end().ends_with("</svg>"));
+    assert_eq!(svg.matches("<svg").count(), 1);
+    assert_eq!(svg.matches("<g").count(), svg.matches("</g>").count());
+    assert_eq!(svg.matches("<text").count(), svg.matches("</text>").count());
+    assert!(svg.contains("<title>1: lib\nI=0.00 A=0.50 balanced</title>"));
+    assert!(svg.contains("<title>2: app, tool\nI=1.00 A=0.00 good</title>"));
+    assert!(svg.contains("Z=±1 (σ = 0.29)"));
+    assert!(svg.contains("over 3 workspace packages"));
+    assert!(svg.contains("mean of A + I − 1: -0.17"));
+    for name in [">lib<", ">app<", ">tool<"] {
+        assert!(svg.contains(name), "the key names {name}");
+    }
+}
+
+#[test]
+fn scatter_statistics_cover_workspace_members_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let external = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(external.path().join("src")).unwrap();
+    std::fs::write(
+        external.path().join("Cargo.toml"),
+        "[package]\nname = \"dep\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    std::fs::write(external.path().join("src/lib.rs"), "pub struct Dep;\n").unwrap();
+    std::fs::create_dir_all(dir.path().join("app/src")).unwrap();
+    std::fs::write(
+        dir.path().join("app/Cargo.toml"),
+        format!(
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\ndep = {{ path = \"{}\" }}\n",
+            toml_path(external.path())
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("app/src/lib.rs"),
+        "use dep::Dep; pub struct App { d: Dep }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("Cargo.toml"),
+        "[workspace]\nmembers = [\"app\"]\n",
+    )
+    .unwrap();
+
+    let out = cargo_bin_cmd!("cargo-anatomy")
+        .arg("-x")
+        .current_dir(dir.path())
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    let scatter = &v["scatter"];
+    // dep (I=0, A=0) is drawn, but only app (I=1, A=0) is measured.
+    assert_eq!(scatter["points"].as_array().unwrap().len(), 2);
+    assert_eq!(scatter["points"][0]["crates"], serde_json::json!(["dep"]));
+    assert_eq!(scatter["distance"]["n"], 1);
+    assert_eq!(scatter["distance"]["sigma"], 0.0);
+}
+
+#[test]
+fn svg_rejects_diagram_only_options() {
+    let dir = scatter_workspace();
+    for (args, message) in [
+        (
+            vec!["-o", "svg", "--graph", "cargo"],
+            "--graph cargo and --graph symbols require -o dot or -o mermaid",
+        ),
+        (
+            vec!["-o", "svg", "--focus", "app"],
+            "--focus requires -o dot or -o mermaid",
+        ),
+    ] {
+        let out = cargo_bin_cmd!("cargo-anatomy")
+            .args(&args)
+            .current_dir(dir.path())
+            .assert()
+            .failure()
+            .get_output()
+            .stderr
+            .clone();
+        assert!(String::from_utf8_lossy(&out).contains(message), "{args:?}");
+    }
+}

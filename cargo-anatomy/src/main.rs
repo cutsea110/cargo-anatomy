@@ -5,6 +5,7 @@
 //! human readable or JSON reports describing structural metrics.
 mod diagram;
 mod layout;
+mod scatter;
 
 use cargo_anatomy::{
     analyze_cargo_packages_for_host, cargo_dependency_graph, crate_target_name, AnalysisHost,
@@ -22,6 +23,7 @@ enum OutputFormat {
     Json,
     Yaml,
     Diagram(diagram::Format),
+    Svg,
 }
 
 impl OutputFormat {
@@ -31,8 +33,9 @@ impl OutputFormat {
             "yaml" => Ok(Self::Yaml),
             "dot" => Ok(Self::Diagram(diagram::Format::Dot)),
             "mermaid" => Ok(Self::Diagram(diagram::Format::Mermaid)),
+            "svg" => Ok(Self::Svg),
             _ => Err(format!(
-                "unknown output format {value:?}, expected json, yaml, dot or mermaid"
+                "unknown output format {value:?}, expected json, yaml, dot, mermaid or svg"
             )),
         }
     }
@@ -282,6 +285,8 @@ struct OutputRoot {
     meta: Meta,
     /// Per-crate analysis results.
     crates: Vec<OutputEntry>,
+    /// Instability against abstraction for every crate, as `-o svg` draws it.
+    scatter: scatter::Scatter,
     /// Additional warnings.
     warnings: Warnings,
 }
@@ -295,6 +300,15 @@ fn emit_results(
     diagram_options: &diagram::Options<'_>,
     meta: Meta,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let scatter = scatter::build(name_map.iter().map(|(crate_name, package_name)| {
+        let detail = &details[crate_name];
+        scatter::Sample {
+            name: package_name,
+            metrics: &detail.metrics,
+            evaluation: &detail.evaluation.d_prime,
+            kind: detail.kind,
+        }
+    }));
     let crates = name_map
         .iter()
         .map(|(crate_name, package_name)| {
@@ -319,6 +333,7 @@ fn emit_results(
     let root = OutputRoot {
         meta,
         crates,
+        scatter,
         warnings: Warnings {
             dependency_cycles: cycles,
         },
@@ -329,6 +344,7 @@ fn emit_results(
         OutputFormat::Diagram(format) => {
             diagram::render(&root.crates, name_map, diagram_options, format)
         }
+        OutputFormat::Svg => scatter::svg(&root.scatter),
     };
     println!("{}", out_str);
     Ok(())
@@ -499,7 +515,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Arg::new("output")
                 .short('o')
                 .long("output")
-                .help("Output format: json, yaml, dot or mermaid")
+                .help("Output format: json, yaml, dot, mermaid or svg. svg draws the scatter of instability against abstraction")
                 .value_name("FORMAT")
                 .value_parser(OutputFormat::parse)
                 .default_value("json"),

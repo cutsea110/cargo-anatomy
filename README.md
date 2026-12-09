@@ -86,6 +86,8 @@ cargo anatomy -o dot
 cargo anatomy -o mermaid
 # Draw only a crate, its direct dependencies and its direct dependents
 cargo anatomy -a -o mermaid --focus my-crate
+# Draw the scatter of instability against abstraction as an SVG image
+cargo anatomy -o svg > scatter.svg
 
 # Fail if metrics violate thresholds (experimental)
 cargo anatomy --h-lt 1.1 --d-prime-ge 0.9
@@ -177,6 +179,32 @@ Convert DOT to an image with
 For large Mermaid diagrams, adjust `maxEdges` in the
 [Mermaid configuration](https://mermaid.js.org/config/schema-docs/config.html#maxedges).
 
+### Scatter of instability and abstraction
+
+`cargo anatomy -o svg > scatter.svg` draws every analyzed package on the plane
+of instability (**I**, across) and abstraction (**A**, up), with the main
+sequence `A + I = 1` as the diagonal. The image is a standalone SVG file.
+
+- Packages whose **I** and **A** are equal to two decimals share one numbered
+  mark, and a larger mark stands for several packages. The key to the right of
+  the plot names the packages of each number.
+- The shape and colour of a mark give the **D'** evaluation: good, balanced,
+  painful or useless.
+- Dashed lines mark Z=±1 and Z=±2: they lie one and two σ from the main
+  sequence, where σ is the root mean square of the signed distance `A + I - 1`
+  over the workspace members. σ is measured from the main sequence rather than
+  from the mean, so it reads as the typical distance of a package. The mean is
+  printed beside it and shows whether the workspace leans to the zone of pain
+  (negative) or the zone of uselessness (positive). A line that would fall
+  outside the plot is not drawn.
+- With `-x`, external packages are drawn too, but σ and the mean still cover
+  workspace members only.
+
+The picture is drawn from the `scatter` object of the JSON and YAML output and
+from nothing else, so the same numbers, places and statistics are available to
+other tools. `--graph cargo`, `--graph symbols` and `--focus` are rejected with
+`-o svg`, and `--show-types-crates` has no effect on it.
+
 ### Source and dependency resolution
 
 Analysis starts at the library and binary targets listed by Cargo and follows
@@ -263,6 +291,14 @@ See [docs/output-schema.md](https://github.com/cutsea110/cargo-anatomy/blob/main
       }
     }
   ],
+  "scatter": {
+    "x": "i",
+    "y": "a",
+    "distance": { "n": 1, "mean": 0.33, "sigma": 0.33 },
+    "points": [
+      { "number": 1, "i": 1.0, "a": 0.33, "evaluation": "good", "crates": ["my_crate"] }
+    ]
+  },
   "warnings": {
     "dependency_cycles": []
   }

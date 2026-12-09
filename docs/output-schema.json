@@ -9,9 +9,10 @@
       "type": "array",
       "items": { "$ref": "#/definitions/CrateOutput" }
     },
+    "scatter": { "$ref": "#/definitions/Scatter" },
     "warnings": { "$ref": "#/definitions/Warnings" }
   },
-  "required": ["meta", "crates", "warnings"],
+  "required": ["meta", "crates", "scatter", "warnings"],
   "definitions": {
     "Metrics": {
       "type": "object",
@@ -101,6 +102,42 @@
         "details": { "$ref": "#/definitions/CrateDetails" }
       },
       "required": ["crate_name", "metrics", "evaluation"],
+      "additionalProperties": false
+    },
+    "Scatter": {
+      "type": "object",
+      "description": "Instability against abstraction for every analyzed package, as -o svg draws it",
+      "properties": {
+        "x": { "type": "string", "enum": ["i"], "description": "Metric on the horizontal axis" },
+        "y": { "type": "string", "enum": ["a"], "description": "Metric on the vertical axis" },
+        "distance": {
+          "type": "object",
+          "description": "Statistics of the signed distance a + i - 1 over the workspace members",
+          "properties": {
+            "n": { "type": "integer", "description": "Number of workspace members measured" },
+            "mean": { "type": "number", "description": "Mean signed distance: negative leans to the zone of pain, positive to the zone of uselessness" },
+            "sigma": { "type": "number", "description": "Root mean square of the signed distance, the distance of the Z=1 lines from the main sequence" }
+          },
+          "required": ["n", "mean", "sigma"],
+          "additionalProperties": false
+        },
+        "points": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "number": { "type": "integer", "description": "Number of the point in the picture, from 1" },
+              "i": { "type": "number", "description": "Instability rounded to two decimals" },
+              "a": { "type": "number", "description": "Abstraction rounded to two decimals" },
+              "evaluation": { "type": "string", "enum": ["good", "balanced", "painful", "useless"] },
+              "crates": { "type": "array", "items": { "type": "string" }, "description": "Packages at this point, sorted by name" }
+            },
+            "required": ["number", "i", "a", "evaluation", "crates"],
+            "additionalProperties": false
+          }
+        }
+      },
+      "required": ["x", "y", "distance", "points"],
       "additionalProperties": false
     },
     "Warnings": {

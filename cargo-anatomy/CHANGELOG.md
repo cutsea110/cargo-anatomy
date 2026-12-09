@@ -2,6 +2,17 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Added
+
+- Add `-o svg`, which draws the scatter of instability against abstraction as a standalone SVG image: one numbered mark per place with a key that names its packages, the main sequence, the `D'` evaluation as the shape and colour of each mark, and control limits at Z=±1 and Z=±2.
+- Add the `scatter` object to the JSON and YAML output. It holds everything `-o svg` draws: the points with their packages and evaluation, and the mean and root mean square (`sigma`) of the signed distance `A + I - 1` over the workspace members. `sigma` is measured from the main sequence, so it is the distance of the Z=1 lines.
+
+### Changed
+
+- **Breaking:** The JSON and YAML output has the new required top-level key `scatter`.
+
 ## [0.10.0] - 2026-12-09
 
 ### Added

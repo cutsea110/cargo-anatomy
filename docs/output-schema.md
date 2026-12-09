@@ -1,13 +1,14 @@
 # Output Format Schema
 
 This document describes the JSON/YAML output produced by `cargo anatomy`.
-When using `-o dot`, the tool outputs a Graphviz DOT graph instead which is not detailed here. The `-o mermaid` option similarly emits a Mermaid diagram.
-The command prints a single object with three sections:
+When using `-o dot`, the tool outputs a Graphviz DOT graph instead which is not detailed here. The `-o mermaid` option similarly emits a Mermaid diagram, and `-o svg` draws the `scatter` section as an SVG image.
+The command prints a single object with four sections:
 
 ```json
 {
   "meta": { ... },
   "crates": [ { "crate_name": "pkg", ... } ],
+  "scatter": { "x": "i", "y": "a", "distance": { ... }, "points": [ ... ] },
   "warnings": { "dependency_cycles": [] }
 }
 ```
@@ -52,6 +53,38 @@ The results also include qualitative labels derived from the metrics:
 | `h` | "high" or "low" relational cohesion. |
 | `i` | "stable", "moderate" or "unstable" based on instability. |
 | `d_prime` | "good", "balanced", "painful" or "useless" depending on the normalized distance. |
+
+## Scatter Object
+
+The `scatter` object holds the scatter of instability against abstraction. It
+is everything `-o svg` draws: the SVG output is made from this object alone.
+
+| Field | Description |
+|-------|-------------|
+| `x` | Metric on the horizontal axis, `i`. |
+| `y` | Metric on the vertical axis, `a`. |
+| `distance` | How the workspace members lie around the main sequence, see below. |
+| `points` | One entry per place in the scatter, ordered by `i`, then `a`. |
+
+`distance` describes the signed distance `A + I - 1`, which is negative on the
+side of the zone of pain and positive on the side of the zone of uselessness.
+Only workspace members are measured, so `-x` does not change it.
+
+| Field | Description |
+|-------|-------------|
+| `n` | Number of workspace members measured. |
+| `mean` | Mean signed distance. It shows which side the workspace leans to. |
+| `sigma` | Root mean square of the signed distance. It is measured from the main sequence, not from `mean`, so a package with `d_prime` equal to `sigma` lies on a Z=1 line. |
+
+Each point stands for the analyzed packages, external ones included, whose `i`
+and `a` are equal to two decimals.
+
+| Field | Description |
+|-------|-------------|
+| `number` | Number of the point in the picture, starting at 1. |
+| `i`, `a` | Instability and abstraction, rounded to two decimals. |
+| `evaluation` | The `d_prime` evaluation of the packages. If rounding joined packages with different evaluations, that of the package farthest from the main sequence. |
+| `crates` | Names of the packages at the point, sorted. |
 
 ## Details Object
 
@@ -122,6 +155,14 @@ The following is a shortened example after running `cargo anatomy -a | jq`:
       }
     }
   ],
+  "scatter": {
+    "x": "i",
+    "y": "a",
+    "distance": { "n": 1, "mean": 0.33, "sigma": 0.33 },
+    "points": [
+      { "number": 1, "i": 1.0, "a": 0.33, "evaluation": "good", "crates": ["my_crate"] }
+    ]
+  },
   "warnings": {
     "dependency_cycles": []
   }
