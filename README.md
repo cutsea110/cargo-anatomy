@@ -31,6 +31,7 @@ macros appear in source dependency details and in the symbols view.
 - **Ca** counts distinct eligible definitions in other analyzed packages that depend on eligible definitions here.
 - **Ce** counts distinct eligible definitions here that depend on eligible definitions in any other analyzed package.
 - **A** is the number of traits divided by `N`.
+- **A used** (`a_used`) is abstraction as dependents use it: of the incoming dependencies, counted as pairs of a definition in another analyzed package and the definition here it depends on, the share whose target is a trait. Where **A** counts the abstractions a package offers, **A used** counts the ones its dependents hold on to, so like **I** it depends on the packages analyzed together. It equals **A** when nothing depends on the package. Evaluations, threshold checks and diagrams keep using **A**.
 - **I** — instability: `I = Ce / (Ce + Ca)`.
 - **D** — distance from the main sequence: `D = |A + I - 1| / sqrt(2)`.
 - **D'** — normalized distance from the main sequence: `D' = |A + I - 1|`.
@@ -241,6 +242,7 @@ See [docs/output-schema.md](https://github.com/cutsea110/cargo-anatomy/blob/main
         "ca": 0,
         "ce": 1,
         "a": 0.33,
+        "a_used": 0.33,
         "i": 1.0,
         "d": 0.24,
         "d_prime": 0.34

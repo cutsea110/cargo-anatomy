@@ -37,6 +37,7 @@ fallback platform.
 | `ca`    | Number of distinct counted definitions in other analyzed packages that depend on a counted definition here. |
 | `ce`    | Number of distinct counted definitions here that depend on a counted definition in another analyzed package. |
 | `a`     | Abstraction ratio, calculated as the number of traits divided by `N`. |
+| `a_used` | Abstraction as dependents use it: of the incoming dependencies (pairs of a counted definition in another analyzed package and the counted definition here it depends on), the share whose target is a trait. Equals `a` when nothing depends on the package. |
 | `i`     | Instability: `Ce / (Ce + Ca)`. |
 | `d`     | Distance from the main sequence: `|A + I - 1| / sqrt(2)`. |
 | `d_prime` | Normalized distance from the main sequence: `|A + I - 1|`. |
@@ -100,6 +101,7 @@ The following is a shortened example after running `cargo anatomy -a | jq`:
         "ca": 0,
         "ce": 1,
         "a": 0.33,
+        "a_used": 0.33,
         "i": 1.0,
         "d": 0.24,
         "d_prime": 0.34

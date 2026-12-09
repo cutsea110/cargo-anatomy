@@ -22,11 +22,12 @@
         "ca": { "type": "integer", "description": "Afferent coupling" },
         "ce": { "type": "integer", "description": "Efferent coupling" },
         "a": { "type": "number", "description": "Ratio of traits to counted types and free functions" },
+        "a_used": { "type": "number", "description": "Share of incoming dependencies whose target is a trait; equals a when nothing depends on the package" },
         "i": { "type": "number", "description": "Instability" },
         "d": { "type": "number", "description": "Distance from main sequence" },
         "d_prime": { "type": "number", "description": "Normalized distance from main sequence" }
       },
-      "required": ["r", "n", "h", "ca", "ce", "a", "i", "d", "d_prime"],
+      "required": ["r", "n", "h", "ca", "ce", "a", "a_used", "i", "d", "d_prime"],
       "additionalProperties": false
     },
     "Evaluation": {

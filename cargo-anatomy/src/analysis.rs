@@ -1,7 +1,7 @@
 use crate::source::{item_attrs, Cfg, Host};
 use crate::{
     evaluate_metrics_with, ClassInfo, ClassKind, CrateDetail, CrateKind, EvaluationThresholds,
-    Metrics,
+    IncomingCounts, Metrics,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use syn::visit::{self, Visit};
@@ -1394,6 +1394,7 @@ struct PackageSummary {
     n: usize,
     r: usize,
     traits: usize,
+    incoming: IncomingCounts,
     afferent: HashSet<SymbolId>,
     efferent: HashSet<SymbolId>,
     internal: InternalEdges,
@@ -1411,6 +1412,7 @@ impl PackageSummary {
             self.afferent.len(),
             self.efferent.len(),
             self.traits,
+            self.incoming,
         );
         let evaluation = evaluate_metrics_with(&metrics, thresholds);
         let internal = |edges: InternalEdges| {
@@ -1484,6 +1486,11 @@ fn summarize(
                 summaries[from].efferent.insert(source);
                 if let Some(target_summary) = summaries.get_mut(to) {
                     target_summary.afferent.insert(source);
+                    target_summary.incoming.all += 1;
+                    target_summary.incoming.on_traits += usize::from(matches!(
+                        index.symbols[target].kind,
+                        Kind::Class(ClassKind::Trait)
+                    ));
                 }
             }
             if let Some(input) = crates.get(to) {

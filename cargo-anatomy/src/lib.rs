@@ -129,6 +129,10 @@ pub struct Metrics {
     pub ce: usize,
     /// Ratio of traits to all counted definitions.
     pub a: f64,
+    /// Abstraction as dependents use it: the share of incoming dependencies, each a
+    /// pair of an external definition and the definition here it depends on, whose
+    /// target is a trait. Equals `a` when nothing depends on the crate.
+    pub a_used: f64,
     /// Instability ratio `ce / (ce + ca)`.
     pub i: f64,
     /// Distance from the main sequence.
@@ -137,8 +141,25 @@ pub struct Metrics {
     pub d_prime: f64,
 }
 
+/// Incoming dependencies of a crate, counted as pairs of an external definition
+/// and the definition it depends on.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct IncomingCounts {
+    /// All such pairs.
+    pub(crate) all: usize,
+    /// The pairs whose target is a trait.
+    pub(crate) on_traits: usize,
+}
+
 impl Metrics {
-    fn from_counts(n: usize, r: usize, ca: usize, ce: usize, traits: usize) -> Self {
+    fn from_counts(
+        n: usize,
+        r: usize,
+        ca: usize,
+        ce: usize,
+        traits: usize,
+        incoming: IncomingCounts,
+    ) -> Self {
         let (h, a) = if n == 0 {
             (0.0, 0.0)
         } else {
@@ -150,6 +171,11 @@ impl Metrics {
             ce as f64 / (ca + ce) as f64
         };
         let d_prime = (a + i - 1.0).abs();
+        let a_used = if incoming.all == 0 {
+            a
+        } else {
+            incoming.on_traits as f64 / incoming.all as f64
+        };
         Self {
             n,
             r,
@@ -157,6 +183,7 @@ impl Metrics {
             ca,
             ce,
             a,
+            a_used,
             i,
             d: d_prime / 2f64.sqrt(),
             d_prime,
@@ -871,6 +898,32 @@ mod tests {
             .and_then(|m| m.get("crate_b"))
             .map(|v| v.contains(&"B".to_string()))
             .unwrap_or(false));
+    }
+
+    #[test]
+    fn a_used_is_the_share_of_incoming_dependencies_on_traits() {
+        // crate_a offers one trait among four definitions (a = 0.25). crate_b reaches
+        // it three times: twice through the trait, once through a struct.
+        let src_a = "pub trait Port {} pub struct Real; pub struct Unused; pub fn helper() {}";
+        let src_b = "use crate_a::{Port, Real};
+            pub struct ViaTrait<P: Port>(P);
+            pub struct AlsoViaTrait(Box<dyn Port>);
+            pub struct Direct(Real);";
+        let src_c = "pub struct Alone;";
+
+        let crates = vec![
+            ("crate_a".to_string(), vec![syn::parse_str(src_a).unwrap()]),
+            ("crate_b".to_string(), vec![syn::parse_str(src_b).unwrap()]),
+            ("crate_c".to_string(), vec![syn::parse_str(src_c).unwrap()]),
+        ];
+        let info = analyze_workspace_details(&crates);
+
+        let a = &info["crate_a"].metrics;
+        assert!((a.a - 0.25).abs() < 1e-6);
+        assert!((a.a_used - 2.0 / 3.0).abs() < 1e-6);
+        // Nothing depends on these, so there is no use to measure: a_used is a.
+        assert_eq!(info["crate_b"].metrics.a_used, info["crate_b"].metrics.a);
+        assert_eq!(info["crate_c"].metrics.a_used, 0.0);
     }
 
     #[test]
@@ -1810,6 +1863,7 @@ mod tests {
             ca: 0,
             ce: 0,
             a: 0.8,
+            a_used: 0.8,
             i: 0.8,
             d: 0.0,
             d_prime: 0.7,
@@ -1827,6 +1881,7 @@ mod tests {
             ca: 0,
             ce: 0,
             a: 0.2,
+            a_used: 0.2,
             i: 0.2,
             d: 0.0,
             d_prime: 0.7,
@@ -1844,6 +1899,7 @@ mod tests {
             ca: 0,
             ce: 0,
             a: 0.5,
+            a_used: 0.5,
             i: 0.5,
             d: 0.0,
             d_prime: 0.5,
@@ -1861,6 +1917,7 @@ mod tests {
             ca: 0,
             ce: 0,
             a: 0.5,
+            a_used: 0.5,
             i: 0.5,
             d: 0.0,
             d_prime: 0.3,
