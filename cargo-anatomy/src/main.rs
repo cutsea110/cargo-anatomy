@@ -14,7 +14,7 @@ use cargo_metadata::{DependencyKind, Metadata, MetadataCommand, NodeDep, Package
 use clap::{Arg, ArgAction, Command, ValueEnum};
 use log::info;
 use serde::Serialize;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy)]
@@ -488,6 +488,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .action(ArgAction::SetTrue),
         )
         .arg(
+            Arg::new("focus")
+                .long("focus")
+                .help("Comma-separated list of crates to centre a DOT or Mermaid diagram on. Draws only these crates, their direct neighbours in the selected --graph view and the edges that touch them")
+                .value_name("CRATES")
+                .value_delimiter(',')
+                .action(ArgAction::Append),
+        )
+        .arg(
             Arg::new("output")
                 .short('o')
                 .long("output")
@@ -603,6 +611,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "--graph cargo displays packages only and cannot be used with --show-types-crates or --show-types-crates-all",
         ));
     }
+    let raw_focus: BTreeSet<String> = matches
+        .get_many::<String>("focus")
+        .into_iter()
+        .flatten()
+        .map(|s| s.to_string())
+        .collect();
+    if !raw_focus.is_empty() {
+        if !matches!(format, OutputFormat::Diagram(_)) {
+            return Err(cargo_anatomy::error_with_location(
+                "--focus requires -o dot or -o mermaid",
+            ));
+        }
+        if matches!(graph_kind, GraphKind::Types) && !show_all {
+            return Err(cargo_anatomy::error_with_location(
+                "--focus with --graph types requires -a/--all, which provides the edges that select the neighbours",
+            ));
+        }
+    }
     let h_lt = matches.get_one::<f64>("h-lt").copied();
     let h_le = matches.get_one::<f64>("h-le").copied();
     let d_prime_gt = matches.get_one::<f64>("d-prime-gt").copied();
@@ -648,6 +674,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let results = analyze_cargo_packages_for_host(&metadata, &packages, eval_thresholds, &host)?;
     let mut show_types_crates = HashSet::new();
+    let mut focus = HashSet::new();
+    let mut unknown_focus = raw_focus.clone();
     let mut name_map = Vec::new();
     let mut details_map = HashMap::new();
     for result in results {
@@ -658,8 +686,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         {
             show_types_crates.insert(result.graph_name.clone());
         }
+        let mut focused = false;
+        for name in [&result.crate_name, &result.package_name, &result.graph_name] {
+            focused |= raw_focus.contains(name);
+            unknown_focus.remove(name);
+        }
+        if focused {
+            focus.insert(result.graph_name.clone());
+        }
         name_map.push((result.graph_name.clone(), result.package_name));
         details_map.insert(result.graph_name, result.detail);
+    }
+    if !unknown_focus.is_empty() {
+        return Err(cargo_anatomy::error_with_location(format!(
+            "--focus names crates that are not analyzed: {}",
+            unknown_focus.into_iter().collect::<Vec<_>>().join(", ")
+        )));
     }
     let cycles = cargo_anatomy::dependency_cycles(&details_map);
 
@@ -684,6 +726,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &diagram::Options {
             graph,
             expanded: &show_types_crates,
+            focus: &focus,
             external_scopes: include_external.then_some(&raw_external_scopes),
             host: host.triple().unwrap_or(&build_platform),
         },

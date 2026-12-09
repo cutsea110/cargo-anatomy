@@ -18,6 +18,9 @@ pub(crate) enum Graph<'a> {
 pub(crate) struct Options<'a> {
     pub(crate) graph: Graph<'a>,
     pub(crate) expanded: &'a HashSet<String>,
+    /// Packages to centre the diagram on. When not empty, only these packages,
+    /// their direct neighbours and the edges that touch them are drawn.
+    pub(crate) focus: &'a HashSet<String>,
     pub(crate) external_scopes: Option<&'a [String]>,
     pub(crate) host: &'a str,
 }
@@ -27,11 +30,18 @@ struct Node<'a> {
     entry: &'a OutputEntry,
     symbols: BTreeMap<&'a str, String>,
     expanded: bool,
+    focused: bool,
     classes: HashSet<&'a str>,
 }
 
 impl<'a> Node<'a> {
-    fn new(entry: &'a OutputEntry, id: String, expanded: bool, ids: &mut HashSet<String>) -> Self {
+    fn new(
+        entry: &'a OutputEntry,
+        id: String,
+        expanded: bool,
+        focused: bool,
+        ids: &mut HashSet<String>,
+    ) -> Self {
         let mut symbols = BTreeMap::new();
         let mut classes = HashSet::new();
         if let Some(details) = &entry.details {
@@ -54,6 +64,7 @@ impl<'a> Node<'a> {
             entry,
             symbols,
             expanded,
+            focused,
             classes,
         }
     }
@@ -92,13 +103,22 @@ impl<'a> Node<'a> {
             Format::Dot if self.expanded => {
                 writeln!(out, "    subgraph cluster_{id} {{").unwrap();
                 writeln!(out, "        label=\"{}\";", self.label("\\n")).unwrap();
+                if self.focused {
+                    writeln!(out, "        penwidth=3;").unwrap();
+                }
                 for (name, id) in &symbols {
                     writeln!(out, "        \"{id}\" [label=\"{name}\"];").unwrap();
                 }
                 writeln!(out, "    }}").unwrap();
             }
             Format::Dot => {
-                writeln!(out, "    \"{id}\" [label=\"{}\"];", self.label("\\n")).unwrap();
+                let style = if self.focused { ", penwidth=3" } else { "" };
+                writeln!(
+                    out,
+                    "    \"{id}\" [label=\"{}\"{style}];",
+                    self.label("\\n")
+                )
+                .unwrap();
             }
             Format::Mermaid if self.expanded => {
                 writeln!(out, "    subgraph {id}[\"{}\"]", self.label("<br/>")).unwrap();
@@ -110,6 +130,9 @@ impl<'a> Node<'a> {
             Format::Mermaid => {
                 writeln!(out, "    {id}[\"{}\"]", self.label("<br/>")).unwrap();
             }
+        }
+        if self.focused && matches!(format, Format::Mermaid) {
+            writeln!(out, "    style {id} stroke-width:4px").unwrap();
         }
     }
 }
@@ -181,6 +204,15 @@ pub(crate) fn render(
         )
         .unwrap();
     }
+    if !options.focus.is_empty() {
+        let comment = match format {
+            Format::Dot => "//",
+            Format::Mermaid => "%%",
+        };
+        let focus: BTreeSet<_> = options.focus.iter().map(String::as_str).collect();
+        let focus = focus.into_iter().collect::<Vec<_>>().join(",");
+        writeln!(out, "    {comment} focus={focus}").unwrap();
+    }
     let mut used = HashSet::new();
     let ids: Vec<_> = names
         .iter()
@@ -195,6 +227,7 @@ pub(crate) fn render(
                 entry,
                 id,
                 options.expanded.contains(name) && entry.details.is_some(),
+                options.focus.contains(name),
                 &mut used,
             )
         })
@@ -223,8 +256,9 @@ pub(crate) fn render(
     // Renderers start their own crossing reduction from the order in which nodes
     // and edges are written, so write them in an order that already has few
     // crossings. Identifiers were allocated above and do not depend on it.
-    let order = Order::new(&nodes, &edges);
-    let mut ordered: Vec<_> = nodes.iter().collect();
+    let drawn = focus_on(&nodes, &mut edges, !options.focus.is_empty());
+    let order = Order::new(&drawn, &edges);
+    let mut ordered = drawn.clone();
     ordered.sort_by_key(|node| node.leaves().into_iter().map(|id| order.place(id)).min());
     edges.sort_by_key(|edge| {
         let [rank, position, symbol_rank, symbol_position] = order.place(edge.target);
@@ -245,6 +279,41 @@ pub(crate) fn render(
     out
 }
 
+/// Narrows the diagram to the focused packages and their direct neighbours.
+/// Edges between two different packages survive only when one of them is
+/// focused, so neighbours are not connected to each other. Edges inside a
+/// drawn package are kept. Without a focus everything is drawn.
+fn focus_on<'a>(
+    nodes: &'a [Node<'a>],
+    edges: &mut Vec<Edge<'a>>,
+    enabled: bool,
+) -> Vec<&'a Node<'a>> {
+    if !enabled {
+        return nodes.iter().collect();
+    }
+    let owners: HashMap<_, _> = nodes
+        .iter()
+        .enumerate()
+        .flat_map(|(package, node)| node.leaves().into_iter().map(move |id| (id, package)))
+        .collect();
+    let mut drawn: Vec<_> = nodes.iter().map(|node| node.focused).collect();
+    edges.retain(|edge| {
+        let (source, target) = (owners[edge.source], owners[edge.target]);
+        let touches_focus = nodes[source].focused || nodes[target].focused;
+        if touches_focus {
+            drawn[source] = true;
+            drawn[target] = true;
+        }
+        source == target || touches_focus
+    });
+    edges.retain(|edge| drawn[owners[edge.source]]);
+    nodes
+        .iter()
+        .zip(drawn)
+        .filter_map(|(node, drawn)| drawn.then_some(node))
+        .collect()
+}
+
 /// Where the layered layout puts each drawn identifier: the rank and position
 /// of its package among the packages, then its own rank and position among
 /// the symbols of that package. Laying out packages first keeps the symbols
@@ -252,10 +321,11 @@ pub(crate) fn render(
 struct Order<'a>(HashMap<&'a str, [usize; 4]>);
 
 impl<'a> Order<'a> {
-    fn new(nodes: &'a [Node<'a>], edges: &[Edge<'a>]) -> Self {
+    fn new(nodes: &[&'a Node<'a>], edges: &[Edge<'a>]) -> Self {
         // The package and the index within it of each identifier.
         let owners: HashMap<_, _> = nodes
             .iter()
+            .copied()
             .enumerate()
             .flat_map(|(package, node)| {
                 node.leaves()
@@ -277,7 +347,7 @@ impl<'a> Order<'a> {
         }
         let packages = layout::place(nodes.len(), &between);
         let mut places = HashMap::new();
-        for ((node, (rank, position)), within) in nodes.iter().zip(packages).zip(within) {
+        for ((node, (rank, position)), within) in nodes.iter().copied().zip(packages).zip(within) {
             let leaves = node.leaves();
             let symbols = layout::place(leaves.len(), &within);
             for (id, (symbol_rank, symbol_position)) in leaves.into_iter().zip(symbols) {

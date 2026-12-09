@@ -83,6 +83,8 @@ cargo anatomy -o yaml
 cargo anatomy -o dot
 # Output in Mermaid format
 cargo anatomy -o mermaid
+# Draw only a crate, its direct dependencies and its direct dependents
+cargo anatomy -a -o mermaid --focus my-crate
 
 # Fail if metrics violate thresholds (experimental)
 cargo anatomy --h-lt 1.1 --d-prime-ge 0.9
@@ -145,6 +147,22 @@ Use `--show-types-crates=<CRATE1,CRATE2>` to expand selected packages into
 individual source symbols in the types and symbols views. The types view
 requires `-a` for this expansion. `--show-types-crates-all` expands all workspace
 packages (experimental).
+
+Use `--focus=<CRATE1,CRATE2>` to centre a diagram on a few packages when the
+whole graph is hard to follow. The diagram then contains the focused packages,
+the packages they depend on directly, the packages that depend on them
+directly, and only the edges with a focused package at one end. Edges between
+two neighbours are left out. The neighbours come from the selected `--graph`
+view, so the types view requires `-a`. Metrics, evaluations and threshold
+checks still cover every analyzed package, focused nodes have a thicker
+border, and a diagram comment records the focus. An expanded package that is
+drawn keeps its own inner edges. To cover a whole workspace, write one diagram
+per package:
+
+```sh
+cargo anatomy | jq -r '.crates[].crate_name' \
+  | xargs -I{} sh -c 'cargo anatomy -a -o mermaid --focus={} > {}.mmd'
+```
 
 Nodes and edges are written in an order chosen by a layered layout heuristic
 (rank assignment, barycenter sweeps and adjacent swaps). Layered renderers such

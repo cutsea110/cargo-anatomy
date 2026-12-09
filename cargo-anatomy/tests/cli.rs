@@ -2765,3 +2765,183 @@ fn reports_syntax_errors_at_the_original_location() {
         assert_contains(&failure.get_output().stderr, expected);
     }
 }
+
+/// `app` uses `core` and `base`, `core` uses `base`, `other` uses `base`.
+fn focus_workspace() -> tempfile::TempDir {
+    let dir = create_workspace(&[
+        (
+            "app",
+            "pub struct App;\npub fn run(_: core_lib::Core, _: base::Base) {}\n",
+        ),
+        (
+            "core_lib",
+            "pub struct Core;\npub struct Inner(pub Core);\npub fn make(_: base::Base) {}\n",
+        ),
+        ("base", "pub struct Base;\n"),
+        ("other", "pub struct Other;\npub fn run(_: base::Base) {}\n"),
+    ]);
+    for (consumer, dependencies) in [
+        ("app", &["core_lib", "base"][..]),
+        ("core_lib", &["base"][..]),
+        ("other", &["base"][..]),
+    ] {
+        let mut manifest = std::fs::OpenOptions::new()
+            .append(true)
+            .open(dir.path().join(consumer).join("Cargo.toml"))
+            .unwrap();
+        writeln!(manifest, "\n[dependencies]").unwrap();
+        for dependency in dependencies {
+            writeln!(manifest, "{dependency} = {{ path = \"../{dependency}\" }}").unwrap();
+        }
+    }
+    dir
+}
+
+fn diagram(root: &Path, args: &[&str]) -> String {
+    let mut cmd = cargo_bin_cmd!("cargo-anatomy");
+    cmd.args(args).current_dir(root);
+    String::from_utf8(cmd.assert().success().get_output().stdout.clone()).unwrap()
+}
+
+#[test]
+fn focus_keeps_direct_neighbours_and_edges_that_touch_the_focus() {
+    let dir = focus_workspace();
+    let root = dir.path();
+
+    let full = diagram(root, &["-a", "-o", "mermaid"]);
+    let focused = diagram(root, &["-a", "-o", "mermaid", "--focus", "core_lib"]);
+    assert!(focused.contains("%% focus=core_lib\n"), "{focused}");
+    assert!(focused.contains("app --|1|--> core_lib"), "{focused}");
+    assert!(focused.contains("core_lib --|1|--> base"), "{focused}");
+    assert!(
+        focused.contains("style core_lib stroke-width:4px"),
+        "{focused}"
+    );
+    // Edges between two neighbours and packages away from the focus are left out.
+    assert!(full.contains("app --|1|--> base"), "{full}");
+    assert!(!focused.contains("app --|1|--> base"), "{focused}");
+    assert!(full.contains("    other["), "{full}");
+    assert!(!focused.contains("other"), "{focused}");
+    // Metrics are those of the whole workspace, not of the drawn part.
+    let label = |out: &str, name: &str| {
+        let line = out
+            .lines()
+            .find(|line| line.contains(&format!("{name}<br/>")));
+        line.unwrap_or_else(|| panic!("missing {name} in {out}"))
+            .to_string()
+    };
+    for name in ["app", "core_lib", "base"] {
+        assert_eq!(label(&full, name), label(&focused, name));
+    }
+
+    let dot = diagram(root, &["-a", "-o", "dot", "--focus", "core_lib"]);
+    assert!(dot.contains("// focus=core_lib\n"), "{dot}");
+    assert!(dot.contains("penwidth=3];"), "{dot}");
+    assert!(dot.contains(r#""app" -> "core_lib""#), "{dot}");
+    assert!(!dot.contains(r#""app" -> "base""#), "{dot}");
+    assert!(!dot.contains("other"), "{dot}");
+}
+
+#[test]
+fn focus_follows_the_selected_graph_view_and_accepts_several_crates() {
+    let dir = focus_workspace();
+    let root = dir.path();
+
+    let cargo = diagram(root, &["--graph=cargo", "-o", "mermaid", "--focus=other"]);
+    assert!(cargo.contains("other --> base"), "{cargo}");
+    assert!(!cargo.contains("app"), "{cargo}");
+    assert!(!cargo.contains("core_lib"), "{cargo}");
+
+    let symbols = diagram(
+        root,
+        &["--graph=symbols", "-o", "mermaid", "--focus=app,other"],
+    );
+    for edge in [
+        r#"app -->|"1"| core_lib"#,
+        r#"app -->|"1"| base"#,
+        r#"other -->|"1"| base"#,
+    ] {
+        assert!(symbols.contains(edge), "{symbols}");
+    }
+    assert!(!symbols.contains("core_lib -->"), "{symbols}");
+
+    // A focused package without edges is still drawn.
+    let alone = create_workspace(&[("solo", "pub struct A;\n"), ("rest", "pub struct B;\n")]);
+    let out = diagram(alone.path(), &["-a", "-o", "mermaid", "--focus=solo"]);
+    assert!(out.contains("    solo["), "{out}");
+    assert!(!out.contains("rest"), "{out}");
+}
+
+#[test]
+fn focus_keeps_the_inner_edges_of_expanded_packages() {
+    let dir = focus_workspace();
+    let root = dir.path();
+    let args = [
+        "-a",
+        "--show-types-crates",
+        "core_lib",
+        "--focus",
+        "core_lib",
+    ];
+
+    let mermaid = diagram(root, &[&args[..], &["-o", "mermaid"]].concat());
+    assert!(
+        mermaid.contains("core_lib_Inner --> core_lib_Core"),
+        "{mermaid}"
+    );
+    assert!(mermaid.contains("app --> core_lib_Core"), "{mermaid}");
+    assert!(mermaid.contains("core_lib_make --> base"), "{mermaid}");
+    assert!(
+        mermaid.contains("style core_lib stroke-width:4px"),
+        "{mermaid}"
+    );
+    assert!(!mermaid.contains("app --> base"), "{mermaid}");
+
+    let dot = diagram(root, &[&args[..], &["-o", "dot"]].concat());
+    assert!(dot.contains("        penwidth=3;"), "{dot}");
+
+    // An expanded neighbour keeps its own edges, a package away from the focus does not.
+    let neighbour = diagram(
+        root,
+        &[
+            "-a",
+            "-o",
+            "mermaid",
+            "--show-types-crates",
+            "core_lib,other",
+            "--focus",
+            "app",
+        ],
+    );
+    assert!(
+        neighbour.contains("core_lib_Inner --> core_lib_Core"),
+        "{neighbour}"
+    );
+    assert!(!neighbour.contains("other"), "{neighbour}");
+}
+
+#[test]
+fn rejects_focus_without_a_diagram_edges_or_known_crates() {
+    let dir = focus_workspace();
+    for (args, message) in [
+        (
+            &["--focus", "app"][..],
+            "--focus requires -o dot or -o mermaid",
+        ),
+        (
+            &["-o", "mermaid", "--focus", "app"][..],
+            "requires -a/--all",
+        ),
+        (
+            &["-a", "-o", "mermaid", "--focus", "app,nope,missing"][..],
+            "not analyzed: missing, nope",
+        ),
+    ] {
+        let result = cargo_bin_cmd!("cargo-anatomy")
+            .args(args)
+            .current_dir(dir.path())
+            .assert()
+            .failure();
+        assert_contains(&result.get_output().stderr, message);
+    }
+}
