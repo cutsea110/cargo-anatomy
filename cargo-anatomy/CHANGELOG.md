@@ -2,6 +2,16 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.10.0] - 2026-12-09
+
+### Added
+
+- Add the `a_used` metric: abstraction as dependents use a package. Of the incoming dependencies, counted as pairs of a counted definition in another analyzed package and the counted definition here it depends on, it is the share whose target is a trait. `a` counts the abstractions a package offers and is the same in every workspace; `a_used` counts the ones its dependents hold on to and, like `i`, depends on the packages analyzed together. It equals `a` when nothing depends on the package. Evaluations, threshold checks and diagrams still use `a`.
+
+### Changed
+
+- **Breaking:** `Metrics` has the new public field `a_used`, and the `metrics` object of the JSON and YAML output has the new required key `a_used`.
+
 ## [0.9.2] - 2026-12-09
 
 ### Added
