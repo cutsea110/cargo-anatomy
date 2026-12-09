@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.9.2] - 2026-12-09
+
+### Added
+
+- Add `--focus=<CRATE1,CRATE2>` to narrow DOT and Mermaid diagrams to the selected packages. The diagram contains the focused packages, their direct dependencies and direct dependents in the selected `--graph` view, and only the edges with a focused package at one end. Focused nodes have a thicker border and a diagram comment records the focus. Metrics, evaluations and threshold checks still cover every analyzed package.
+
 ## [0.9.1] - 2026-12-08
 
 ### Changed
