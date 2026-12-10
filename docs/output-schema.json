@@ -23,12 +23,12 @@
         "ca": { "type": "integer", "description": "Afferent coupling" },
         "ce": { "type": "integer", "description": "Efferent coupling" },
         "a": { "type": "number", "description": "Ratio of traits to counted types and free functions" },
-        "a_used": { "type": "number", "description": "Share of incoming dependencies whose target is a trait; equals a when nothing depends on the package" },
+        "a_effective": { "type": "number", "description": "Share of incoming dependencies whose target is a trait; equals a when nothing depends on the package" },
         "i": { "type": "number", "description": "Instability" },
         "d": { "type": "number", "description": "Distance from main sequence" },
         "d_prime": { "type": "number", "description": "Normalized distance from main sequence" }
       },
-      "required": ["r", "n", "h", "ca", "ce", "a", "a_used", "i", "d", "d_prime"],
+      "required": ["r", "n", "h", "ca", "ce", "a", "a_effective", "i", "d", "d_prime"],
       "additionalProperties": false
     },
     "Evaluation": {
@@ -109,7 +109,7 @@
       "description": "Instability against abstraction for every analyzed package, as -o svg draws it",
       "properties": {
         "x": { "type": "string", "enum": ["i"], "description": "Metric on the horizontal axis" },
-        "y": { "type": "string", "enum": ["a", "a_used"], "description": "Measure of abstraction on the vertical axis: the one in use" },
+        "y": { "type": "string", "enum": ["a", "a_effective"], "description": "Measure of abstraction on the vertical axis: the one in use" },
         "distance": {
           "type": "object",
           "description": "Statistics of the signed distance y + x - 1 over the workspace members",
@@ -198,7 +198,7 @@
       "properties": {
         "abstract_min": { "type": "number" },
         "concrete_max": { "type": "number" },
-        "measure": { "type": "string", "enum": ["a", "a_used"], "description": "What stands for abstraction in d, d_prime, the evaluations and the scatter" }
+        "measure": { "type": "string", "enum": ["a", "a_effective"], "description": "What stands for abstraction in d, d_prime, the evaluations and the scatter" }
       },
       "required": ["abstract_min", "concrete_max", "measure"],
       "additionalProperties": false

@@ -31,12 +31,12 @@ macros appear in source dependency details and in the symbols view.
 - **Ca** counts distinct eligible definitions in other analyzed packages that depend on eligible definitions here.
 - **Ce** counts distinct eligible definitions here that depend on eligible definitions in any other analyzed package.
 - **A** is the number of traits divided by `N`.
-- **A used** (`a_used`) is abstraction as dependents use it: of the incoming dependencies, counted as pairs of a definition in another analyzed package and the definition here it depends on, the share whose target is a trait. Where **A** counts the abstractions a package offers, **A used** counts the ones its dependents hold on to, so like **I** it depends on the packages analyzed together. It equals **A** when nothing depends on the package.
+- **Effective A** (`a_effective`) is abstraction as dependents use it: of the incoming dependencies, counted as pairs of a definition in another analyzed package and the definition here it depends on, the share whose target is a trait. Where **A** counts the abstractions a package offers, **effective A** counts the ones its dependents hold on to, so like **I** it depends on the packages analyzed together. It equals **A** when nothing depends on the package.
 - **I** — instability: `I = Ce / (Ce + Ca)`.
 - **D** — distance from the main sequence: `D = |A + I - 1| / sqrt(2)`.
 - **D'** — normalized distance from the main sequence: `D' = |A + I - 1|`.
 
-**A** in the distance is the measure of abstraction in use. By default it is **A** itself. With `--abstraction a_used`, or `measure = "a_used"` under `[evaluation.abstraction]` in the configuration, **A used** takes its place in everything that follows from it: `d`, `d_prime`, the `a` and `d_prime` evaluations, the `--d-prime-*` threshold checks, the diagram labels (which then show `a_used=` and `A_used=`) and the scatter. The values `a` and `a_used` themselves are reported either way, and `meta.config` records the measure used. The command line wins over the configuration.
+**A** in the distance is the measure of abstraction in use. By default it is **A** itself. With `--abstraction a_effective`, or `measure = "a_effective"` under `[evaluation.abstraction]` in the configuration, **effective A** takes its place in everything that follows from it: `d`, `d_prime`, the `a` and `d_prime` evaluations, the `--d-prime-*` threshold checks, the diagram labels (which then show `a_effective=` and `A_effective=`) and the scatter. The values `a` and `a_effective` themselves are reported either way, and `meta.config` records the measure used. The command line wins over the configuration. The former name `a_used` is deprecated; `--abstraction` and `measure` still accept it.
 
 Each source contributes at most once to the relevant coupling count, even if
 it refers to several external definitions or packages.
@@ -91,7 +91,7 @@ cargo anatomy -a -o mermaid --focus my-crate
 # Draw the scatter of instability against abstraction as an SVG image
 cargo anatomy -o svg > scatter.svg
 # Work everything out from abstraction as dependents use it, here the scatter
-cargo anatomy -o svg --abstraction a_used > scatter-used.svg
+cargo anatomy -o svg --abstraction a_effective > scatter-effective.svg
 
 # Fail if metrics violate thresholds (experimental)
 cargo anatomy --h-lt 1.1 --d-prime-ge 0.9
@@ -207,8 +207,8 @@ sequence `A + I = 1` as the diagonal. The image is a standalone SVG file.
   workspace members only.
 
 The vertical axis is the measure of abstraction in use. With
-`--abstraction a_used` it is **A used**, and the places, the mean, σ and the
-evaluation of each mark follow the distance `|A used + I - 1|`, like the
+`--abstraction a_effective` it is **effective A**, and the places, the mean, σ and the
+evaluation of each mark follow the distance `|A_effective + I - 1|`, like the
 metrics and evaluations of the crates in the rest of the output. This shows how
 the packages lie when abstraction is measured by what their dependents hold on
 to.
@@ -285,7 +285,7 @@ See [docs/output-schema.md](https://github.com/cutsea110/cargo-anatomy/blob/main
         "ca": 0,
         "ce": 1,
         "a": 0.33,
-        "a_used": 0.33,
+        "a_effective": 0.33,
         "i": 1.0,
         "d": 0.24,
         "d_prime": 0.34
@@ -331,7 +331,7 @@ Enable `RUST_LOG=info` to see progress logs during analysis.
   [evaluation.abstraction]
   abstract_min = 0.7   # minimum ratio considered abstract
   concrete_max = 0.3   # maximum ratio considered concrete
-  measure = "a"        # what stands for abstraction: "a" or "a_used"
+  measure = "a"        # what stands for abstraction: "a" or "a_effective"
 
   [evaluation.cohesion]
   high_gt = 1.0        # values greater than this are high cohesion

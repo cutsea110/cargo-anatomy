@@ -133,8 +133,8 @@ const CONFIG_TEMPLATE: &str = "# Configuration for cargo-anatomy\n\n\
   concrete_max = 0.3\n\
   # What stands for abstraction in D, D', the evaluations, the threshold\n\
   # checks, the diagram labels and the scatter:\n\
-  #   \"a\"       what a package offers: traits / N\n\
-  #   \"a_used\"  what its dependents use: incoming dependencies on traits / all incoming\n\
+  #   \"a\"            what a package offers: traits / N\n\
+  #   \"a_effective\"  what its dependents use: incoming dependencies on traits / all incoming\n\
   measure = \"a\"\n\
 \n\
   [evaluation.cohesion]\n\
@@ -554,8 +554,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .value_parser(clap::builder::PossibleValuesParser::new([
                     clap::builder::PossibleValue::new("a")
                         .help("Abstraction a package offers: traits / N"),
-                    clap::builder::PossibleValue::new("a_used").alias("a-used").help(
-                        "Abstraction as dependents use it: incoming dependencies on traits / all incoming",
+                    clap::builder::PossibleValue::new("a_effective").aliases(["a-effective", "a_used", "a-used"]).help(
+                        "Effective abstraction, abstraction as dependents use it: incoming dependencies on traits / all incoming",
                     ),
                 ])),
         )
@@ -696,7 +696,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // The command line wins over the config, and the output reports what was used.
     match matches.get_one::<String>("abstraction").map(String::as_str) {
         Some("a") => config_used.evaluation.abstraction.measure = AbstractionMeasure::A,
-        Some(_) => config_used.evaluation.abstraction.measure = AbstractionMeasure::AUsed,
+        Some(_) => config_used.evaluation.abstraction.measure = AbstractionMeasure::AEffective,
         None => {}
     }
     let eval_thresholds = &config_used.evaluation;

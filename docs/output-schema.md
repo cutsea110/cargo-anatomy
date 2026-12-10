@@ -38,16 +38,16 @@ fallback platform.
 | `ca`    | Number of distinct counted definitions in other analyzed packages that depend on a counted definition here. |
 | `ce`    | Number of distinct counted definitions here that depend on a counted definition in another analyzed package. |
 | `a`     | Abstraction ratio, calculated as the number of traits divided by `N`. |
-| `a_used` | Abstraction as dependents use it: of the incoming dependencies (pairs of a counted definition in another analyzed package and the counted definition here it depends on), the share whose target is a trait. Equals `a` when nothing depends on the package. |
+| `a_effective` | Effective abstraction, abstraction as dependents use it: of the incoming dependencies (pairs of a counted definition in another analyzed package and the counted definition here it depends on), the share whose target is a trait. Equals `a` when nothing depends on the package. |
 | `i`     | Instability: `Ce / (Ce + Ca)`. |
 | `d`     | Distance from the main sequence: `|A + I - 1| / sqrt(2)`, where `A` is the measure of abstraction in use (see below). |
 | `d_prime` | Normalized distance from the main sequence: `|A + I - 1|`, with the same measure. |
 
-The measure of abstraction in use is `a` by default and `a_used` with
-`--abstraction a_used` or `measure = "a_used"` under `[evaluation.abstraction]`
+The measure of abstraction in use is `a` by default and `a_effective` with
+`--abstraction a_effective` or `measure = "a_effective"` under `[evaluation.abstraction]`
 in the configuration. It decides `d`, `d_prime`, the `a` and `d_prime`
 evaluations, the threshold checks, the diagram labels and the `scatter`
-object. `a` and `a_used` themselves are reported either way, and
+object. `a` and `a_effective` themselves are reported either way, and
 `meta.config.evaluation.abstraction.measure` records the measure used.
 
 ## Evaluation Object
@@ -69,7 +69,7 @@ is everything `-o svg` draws: the SVG output is made from this object alone.
 | Field | Description |
 |-------|-------------|
 | `x` | Metric on the horizontal axis, `i`. |
-| `y` | Measure of abstraction on the vertical axis, the one in use: `a` or `a_used`. |
+| `y` | Measure of abstraction on the vertical axis, the one in use: `a` or `a_effective`. |
 | `distance` | How the workspace members lie around the main sequence, see below. |
 | `points` | One entry per place in the scatter, ordered by `x`, then `y`. |
 
@@ -145,7 +145,7 @@ The following is a shortened example after running `cargo anatomy -a | jq`:
         "ca": 0,
         "ce": 1,
         "a": 0.33,
-        "a_used": 0.33,
+        "a_effective": 0.33,
         "i": 1.0,
         "d": 0.24,
         "d_prime": 0.34

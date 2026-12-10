@@ -8,22 +8,22 @@ use std::fmt::Write;
 fn symbol(y: AbstractionMeasure) -> &'static str {
     match y {
         AbstractionMeasure::A => "A",
-        AbstractionMeasure::AUsed => "A_used",
+        AbstractionMeasure::AEffective => "A_effective",
     }
 }
 
 fn title(y: AbstractionMeasure) -> &'static str {
     match y {
         AbstractionMeasure::A => "Instability and abstraction of each package",
-        AbstractionMeasure::AUsed => "Instability and abstraction as used of each package",
+        AbstractionMeasure::AEffective => "Instability and effective abstraction of each package",
     }
 }
 
 fn axis(y: AbstractionMeasure) -> &'static str {
     match y {
         AbstractionMeasure::A => "Abstraction A = traits / N",
-        AbstractionMeasure::AUsed => {
-            "Abstraction as used A_used = incoming dependencies on traits / all incoming"
+        AbstractionMeasure::AEffective => {
+            "Effective abstraction A_effective = incoming dependencies on traits / all incoming"
         }
     }
 }
@@ -489,7 +489,7 @@ pub(crate) fn svg(scatter: &Scatter) -> String {
         ly,
         match scatter.y {
             AbstractionMeasure::A => "D′ evaluation".to_string(),
-            AbstractionMeasure::AUsed => format!("D′ evaluation with {symbol}"),
+            AbstractionMeasure::AEffective => format!("D′ evaluation with {symbol}"),
         }
     );
     ly += 18.0;
@@ -606,20 +606,20 @@ mod tests {
     }
 
     #[test]
-    fn a_used_scatter_names_its_measure() {
+    fn a_effective_scatter_names_its_measure() {
         let s = scatter_of(
-            Abstraction::AUsed,
+            Abstraction::AEffective,
             &[("p", 0.25, 0.5, DistanceEval::Good, CrateKind::Workspace)],
         );
-        assert_eq!(s.y, Abstraction::AUsed);
-        assert_eq!(serde_json::to_value(&s).unwrap()["y"], "a_used");
+        assert_eq!(s.y, Abstraction::AEffective);
+        assert_eq!(serde_json::to_value(&s).unwrap()["y"], "a_effective");
         let out = svg(&s);
-        assert!(out.contains(">Instability and abstraction as used of each package<"));
-        assert!(out.contains("A_used = incoming dependencies on traits / all incoming"));
-        assert!(out.contains("I=0.25 A_used=0.50 good"));
-        assert!(out.contains("main sequence (A_used + I = 1)"));
-        assert!(out.contains("σ: standard deviation of A_used + I − 1"));
-        assert!(out.contains("D′ evaluation with A_used"));
+        assert!(out.contains(">Instability and effective abstraction of each package<"));
+        assert!(out.contains("A_effective = incoming dependencies on traits / all incoming"));
+        assert!(out.contains("I=0.25 A_effective=0.50 good"));
+        assert!(out.contains("main sequence (A_effective + I = 1)"));
+        assert!(out.contains("σ: standard deviation of A_effective + I − 1"));
+        assert!(out.contains("D′ evaluation with A_effective"));
         assert!(!out.contains("traits / N"));
     }
 
