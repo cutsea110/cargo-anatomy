@@ -152,8 +152,10 @@ the symbols view to inspect the references found by source analysis.
 
 Use `--show-types-crates=<CRATE1,CRATE2>` to expand selected packages into
 individual source symbols in the types and symbols views. The types view
-requires `-a` for this expansion. `--show-types-crates-all` expands all workspace
-packages (experimental).
+requires `-a` for this expansion. DOT and Mermaid diagrams group symbols in
+nested boxes for their defining modules. For packages with multiple Cargo
+targets, each target has its own box. `--show-types-crates-all` expands all
+workspace packages (experimental).
 
 Use `--focus=<CRATE1,CRATE2>` to centre a diagram on a few packages when the
 whole graph is hard to follow. The diagram then contains the focused packages,

@@ -8,8 +8,8 @@ mod layout;
 mod scatter;
 
 use cargo_anatomy::{
-    analyze_cargo_packages_for_host, cargo_dependency_graph, crate_target_name, AbstractionMeasure,
-    AnalysisHost, CrateDetail, CrateKind,
+    analyze_cargo_packages_for_host_with_modules, cargo_dependency_graph, crate_target_name,
+    AbstractionMeasure, AnalysisHost, CrateDetail, CrateKind,
 };
 use cargo_metadata::{DependencyKind, Metadata, MetadataCommand, NodeDep, Package, Resolve};
 use clap::{Arg, ArgAction, Command, ValueEnum};
@@ -511,7 +511,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .arg(
             Arg::new("show-types-crates")
                 .long("show-types-crates")
-                .help("Comma-separated list of crates to render with type-level detail")
+                .help("Comma-separated list of crates to expand into symbols grouped by module")
                 .value_name("CRATES")
                 .value_delimiter(',')
                 .action(ArgAction::Append),
@@ -519,7 +519,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .arg(
             Arg::new("show-types-crates-all")
                 .long("show-types-crates-all")
-                .help("Render types for all workspace crates (experimental)")
+                .help("Expand all workspace crates into symbols grouped by module (experimental)")
                 .action(ArgAction::SetTrue),
         )
         .arg(
@@ -726,19 +726,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             diagram::Graph::Cargo(&cargo_dependencies)
         }
     };
-    let results = analyze_cargo_packages_for_host(&metadata, &packages, eval_thresholds, &host)?;
-    let mut show_types_crates = HashSet::new();
+    let include_details = show_all || !matches!(graph, diagram::Graph::Types);
+    let include_modules = include_details
+        && matches!(format, OutputFormat::Diagram(_))
+        && (show_types_crates_all || !raw_show_types_crates.is_empty());
+    let results = analyze_cargo_packages_for_host_with_modules(
+        &metadata,
+        &packages,
+        eval_thresholds,
+        &host,
+        include_modules,
+    )?;
+    let mut expanded = HashMap::new();
     let mut focus = HashSet::new();
     let mut unknown_focus = raw_focus.clone();
     let mut name_map = Vec::new();
     let mut details_map = HashMap::new();
-    for result in results {
-        if (show_types_crates_all && result.detail.kind == CrateKind::Workspace)
-            || [&result.crate_name, &result.package_name, &result.graph_name]
-                .into_iter()
-                .any(|name| raw_show_types_crates.contains(name))
+    for (result, modules) in results {
+        if include_modules
+            && ((show_types_crates_all && result.detail.kind == CrateKind::Workspace)
+                || [&result.crate_name, &result.package_name, &result.graph_name]
+                    .into_iter()
+                    .any(|name| raw_show_types_crates.contains(name)))
         {
-            show_types_crates.insert(result.graph_name.clone());
+            expanded.insert(result.graph_name.clone(), modules);
         }
         let mut focused = false;
         for name in [&result.crate_name, &result.package_name, &result.graph_name] {
@@ -767,7 +778,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             || d_prime_ge.is_some_and(|limit| metrics.d_prime >= limit)
     });
 
-    let include_details = show_all || !matches!(graph, diagram::Graph::Types);
     // Without a detected compiler host, analysis falls back to the platform this
     // binary was built for, so report that platform.
     let build_platform = format!("{}/{}", std::env::consts::OS, std::env::consts::ARCH);
@@ -779,7 +789,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         include_details,
         &diagram::Options {
             graph,
-            expanded: &show_types_crates,
+            expanded: &expanded,
             focus: &focus,
             external_scopes: include_external.then_some(&raw_external_scopes),
             host: host.triple().unwrap_or(&build_platform),

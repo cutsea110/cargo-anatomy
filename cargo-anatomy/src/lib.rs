@@ -17,10 +17,17 @@ use std::panic::Location;
 use syn::File;
 
 pub use source::{parse_package, Host as AnalysisHost};
+#[doc(hidden)]
+pub use workspace::analyze_cargo_packages_for_host_with_modules;
 pub use workspace::{
     analyze_cargo_packages, analyze_cargo_packages_for_host, cargo_dependency_graph,
     crate_target_name, PackageAnalysis,
 };
+
+/// Definition paths keyed by symbol name. Single-target crate roots are omitted.
+/// In multi-target packages, paths begin with the defining target's label.
+#[doc(hidden)]
+pub type SymbolModules = BTreeMap<String, Vec<String>>;
 
 /// Wrap an error with file and line information.
 ///
@@ -688,6 +695,7 @@ pub fn analyze_package(
         &EvaluationThresholds::default(),
         workspace_types,
         Some(&host),
+        None,
     )
     .pop()
     .expect("one result for the package")

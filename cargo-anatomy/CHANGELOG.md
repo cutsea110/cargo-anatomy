@@ -2,6 +2,14 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Changed
+
+- Group symbols by their defining modules in expanded Mermaid and DOT
+  diagrams. Nested modules appear inside their parents, and packages with
+  multiple Cargo targets group their symbols by target first.
+
 ## [0.11.0] - 2026-12-10
 
 ### Changed

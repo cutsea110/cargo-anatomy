@@ -2,7 +2,7 @@ use crate::analysis::{analyze, CrateInput, TargetInput};
 use crate::source::{
     default_features, enable_features, is_library, parse_targets, primary_target, Cfg, Host,
 };
-use crate::{CrateDetail, CrateKind, EvaluationThresholds};
+use crate::{CrateDetail, CrateKind, EvaluationThresholds, SymbolModules};
 use cargo_metadata::{Dependency, DependencyKind, Metadata, Node, Package, PackageId, Resolve};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -34,6 +34,23 @@ pub fn analyze_cargo_packages_for_host(
     thresholds: &EvaluationThresholds,
     host: &Host,
 ) -> Result<Vec<PackageAnalysis>, Box<dyn std::error::Error>> {
+    Ok(
+        analyze_cargo_packages_for_host_with_modules(metadata, packages, thresholds, host, false)?
+            .into_iter()
+            .map(|(analysis, _)| analysis)
+            .collect(),
+    )
+}
+
+/// Analyze Cargo packages and optionally collect their symbols' module paths for diagrams.
+#[doc(hidden)]
+pub fn analyze_cargo_packages_for_host_with_modules(
+    metadata: &Metadata,
+    packages: &[&Package],
+    thresholds: &EvaluationThresholds,
+    host: &Host,
+    include_modules: bool,
+) -> Result<Vec<(PackageAnalysis, SymbolModules)>, Box<dyn std::error::Error>> {
     let packages = unique_packages(packages);
     let package_indices: HashMap<_, _> = packages
         .iter()
@@ -98,15 +115,26 @@ pub fn analyze_cargo_packages_for_host(
         })
         .collect();
 
-    let details = analyze(&inputs, thresholds, &HashSet::new(), Some(host));
+    let mut modules = vec![SymbolModules::new(); packages.len()];
+    let details = analyze(
+        &inputs,
+        thresholds,
+        &HashSet::new(),
+        Some(host),
+        include_modules.then_some(&mut modules),
+    );
     Ok(names
         .into_iter()
         .zip(details)
-        .map(|(names, detail)| PackageAnalysis {
-            package_name: names.package,
-            crate_name: names.krate,
-            graph_name: names.graph,
-            detail,
+        .zip(modules)
+        .map(|((names, detail), modules)| {
+            let analysis = PackageAnalysis {
+                package_name: names.package,
+                crate_name: names.krate,
+                graph_name: names.graph,
+                detail,
+            };
+            (analysis, modules)
         })
         .collect())
 }

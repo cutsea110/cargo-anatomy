@@ -1,5 +1,5 @@
 use crate::{layout, CrateDetails, OutputEntry};
-use cargo_anatomy::{AbstractionMeasure, ClassKind};
+use cargo_anatomy::{AbstractionMeasure, ClassKind, SymbolModules};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write;
 
@@ -17,7 +17,7 @@ pub(crate) enum Graph<'a> {
 
 pub(crate) struct Options<'a> {
     pub(crate) graph: Graph<'a>,
-    pub(crate) expanded: &'a HashSet<String>,
+    pub(crate) expanded: &'a HashMap<String, SymbolModules>,
     /// Packages to centre the diagram on. When not empty, only these packages,
     /// their direct neighbours and the edges that touch them are drawn.
     pub(crate) focus: &'a HashSet<String>,
@@ -31,7 +31,7 @@ struct Node<'a> {
     id: String,
     entry: &'a OutputEntry,
     symbols: BTreeMap<&'a str, String>,
-    expanded: bool,
+    module_paths: Option<&'a SymbolModules>,
     focused: bool,
     classes: HashSet<&'a str>,
     abstraction: AbstractionMeasure,
@@ -41,7 +41,7 @@ impl<'a> Node<'a> {
     fn new(
         entry: &'a OutputEntry,
         id: String,
-        expanded: bool,
+        module_paths: Option<&'a SymbolModules>,
         focused: bool,
         abstraction: AbstractionMeasure,
         ids: &mut HashSet<String>,
@@ -56,7 +56,7 @@ impl<'a> Node<'a> {
                     .filter(|class| !matches!(class.kind, ClassKind::Macro))
                     .map(|class| class.name.as_str()),
             );
-            if expanded {
+            if module_paths.is_some() {
                 for name in symbol_names(details) {
                     let symbol_id = allocate_id(&format!("{id}_{name}"), ids);
                     symbols.insert(name, symbol_id);
@@ -67,15 +67,19 @@ impl<'a> Node<'a> {
             id,
             entry,
             symbols,
-            expanded,
+            module_paths: module_paths.filter(|_| entry.details.is_some()),
             focused,
             classes,
             abstraction,
         }
     }
 
+    fn expanded(&self) -> bool {
+        self.module_paths.is_some()
+    }
+
     fn symbol(&self, name: &str) -> &str {
-        if self.expanded {
+        if self.expanded() {
             &self.symbols[name]
         } else {
             &self.id
@@ -98,28 +102,28 @@ impl<'a> Node<'a> {
 
     /// The identifiers this node draws: its symbols when expanded, else itself.
     fn leaves(&self) -> Vec<&str> {
-        if self.expanded {
+        if self.expanded() {
             self.symbols.values().map(String::as_str).collect()
         } else {
             vec![&self.id]
         }
     }
 
-    fn draw(&self, out: &mut String, format: Format, order: &Order<'_>) {
+    fn draw(
+        &self,
+        out: &mut String,
+        format: Format,
+        order: &Order<'_>,
+        used: &mut HashSet<String>,
+    ) {
         let id = &self.id;
-        let mut symbols: Vec<_> = self.symbols.iter().collect();
-        symbols.sort_by_key(|(_, id)| order.place(id));
         match format {
-            Format::Dot if self.expanded => {
+            Format::Dot if self.expanded() => {
                 writeln!(out, "    subgraph cluster_{id} {{").unwrap();
                 writeln!(out, "        label=\"{}\";", self.label("\\n")).unwrap();
                 if self.focused {
                     writeln!(out, "        penwidth=3;").unwrap();
                 }
-                for (name, id) in &symbols {
-                    writeln!(out, "        \"{id}\" [label=\"{name}\"];").unwrap();
-                }
-                writeln!(out, "    }}").unwrap();
             }
             Format::Dot => {
                 let style = if self.focused { ", penwidth=3" } else { "" };
@@ -130,21 +134,89 @@ impl<'a> Node<'a> {
                 )
                 .unwrap();
             }
-            Format::Mermaid if self.expanded => {
+            Format::Mermaid if self.expanded() => {
                 writeln!(out, "    subgraph {id}[\"{}\"]", self.label("<br/>")).unwrap();
-                for (name, id) in &symbols {
-                    writeln!(out, "        {id}[\"{name}\"]").unwrap();
-                }
-                writeln!(out, "    end").unwrap();
             }
             Format::Mermaid => {
                 writeln!(out, "    {id}[\"{}\"]", self.label("<br/>")).unwrap();
             }
         }
+        if let Some(module_paths) = self.module_paths {
+            let mut symbols: Vec<_> = self.symbols.iter().collect();
+            symbols.sort_by_key(|(_, id)| order.place(id));
+            let mut root = Module::default();
+            for (position, (&name, id)) in symbols.into_iter().enumerate() {
+                let path = module_paths.get(name).map_or(&[][..], Vec::as_slice);
+                let mut module = &mut root;
+                for component in path {
+                    module = module.children.entry(component).or_insert_with(|| Module {
+                        position,
+                        ..Module::default()
+                    });
+                }
+                module.symbols.push((name, id));
+            }
+            root.draw(out, format, id, 8, used);
+            close_subgraph(out, format, 4);
+        }
         if self.focused && matches!(format, Format::Mermaid) {
             writeln!(out, "    style {id} stroke-width:4px").unwrap();
         }
     }
+}
+
+#[derive(Default)]
+struct Module<'a> {
+    /// Position of the first symbol belonging to this module or its children.
+    position: usize,
+    symbols: Vec<(&'a str, &'a str)>,
+    children: BTreeMap<&'a str, Module<'a>>,
+}
+
+impl Module<'_> {
+    fn draw(
+        &self,
+        out: &mut String,
+        format: Format,
+        parent: &str,
+        indent: usize,
+        used: &mut HashSet<String>,
+    ) {
+        for (name, id) in &self.symbols {
+            match format {
+                Format::Dot => writeln!(out, "{:indent$}\"{id}\" [label=\"{name}\"];", ""),
+                Format::Mermaid => writeln!(out, "{:indent$}{id}[\"{name}\"]", ""),
+            }
+            .unwrap();
+        }
+        let mut children: Vec<_> = self.children.iter().collect();
+        children.sort_by_key(|(_, module)| module.position);
+        for (name, module) in children {
+            let id = allocate_id(&format!("{parent}_module_{name}"), used);
+            match format {
+                Format::Dot => {
+                    writeln!(out, "{:indent$}subgraph cluster_{id} {{", "").unwrap();
+                    let attributes = indent + 4;
+                    writeln!(out, "{:attributes$}label=\"{name}\";", "").unwrap();
+                    // Nested clusters inherit the package's border width in DOT.
+                    writeln!(out, "{:attributes$}penwidth=1;", "").unwrap();
+                }
+                Format::Mermaid => {
+                    writeln!(out, "{:indent$}subgraph {id}[\"{name}\"]", "").unwrap()
+                }
+            }
+            module.draw(out, format, &id, indent + 4, used);
+            close_subgraph(out, format, indent);
+        }
+    }
+}
+
+fn close_subgraph(out: &mut String, format: Format, indent: usize) {
+    let closing = match format {
+        Format::Dot => "}",
+        Format::Mermaid => "end",
+    };
+    writeln!(out, "{:indent$}{closing}", "").unwrap();
 }
 
 fn symbol_names(details: &CrateDetails) -> BTreeSet<&str> {
@@ -236,7 +308,7 @@ pub(crate) fn render(
             Node::new(
                 entry,
                 id,
-                options.expanded.contains(name) && entry.details.is_some(),
+                options.expanded.get(name),
                 options.focus.contains(name),
                 options.abstraction,
                 &mut used,
@@ -279,7 +351,7 @@ pub(crate) fn render(
         )
     });
     for node in ordered {
-        node.draw(&mut out, format, &order);
+        node.draw(&mut out, format, &order, &mut used);
     }
     for edge in &edges {
         edge.draw(&mut out, format);
@@ -454,7 +526,7 @@ fn source_edges<'a>(
     let Some(details) = &node.entry.details else {
         return;
     };
-    if node.expanded {
+    if node.expanded() {
         for (source, targets) in &details.internal_depends_on {
             for target in targets {
                 edges.push(Edge {
@@ -473,7 +545,7 @@ fn source_edges<'a>(
             let Some(target_node) = nodes.get(destination.as_str()) else {
                 continue;
             };
-            if node.expanded || target_node.expanded {
+            if node.expanded() || target_node.expanded() {
                 for target in targets {
                     individual.insert((node.symbol(source), target_node.symbol(target)));
                 }
