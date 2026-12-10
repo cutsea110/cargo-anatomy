@@ -1,7 +1,7 @@
 use crate::source::{item_attrs, prune_expr, Cfg, Host};
 use crate::{
     evaluate_metrics_with, ClassInfo, ClassKind, CrateDetail, CrateKind, EvaluationThresholds,
-    IncomingCounts, Metrics,
+    IncomingCounts, Metrics, SymbolModules,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use syn::visit::{self, Visit};
@@ -203,6 +203,27 @@ impl Index {
             .is_some_and(|variants| variants.contains(name))
     }
 
+    fn module_path(
+        &self,
+        symbol: &Symbol,
+        package: &CrateInput<'_>,
+        roots: &[ScopeId],
+    ) -> Vec<String> {
+        let scope = &self.scopes[symbol.scope];
+        let mut module = &self.scopes[scope.module];
+        let mut path = Vec::new();
+        while let Some(parent) = module.module_parent {
+            let parent = &self.scopes[parent];
+            path.push(module.path[parent.path.len()..].join("::"));
+            module = parent;
+        }
+        if roots.len() > 1 {
+            path.push(target_label(package, roots, scope.root));
+        }
+        path.reverse();
+        path
+    }
+
     fn paths(&self, crates: &[CrateInput<'_>], roots: &[Vec<ScopeId>]) -> Vec<String> {
         let mut leaves = HashMap::new();
         let mut qualified = HashMap::new();
@@ -237,17 +258,9 @@ impl Index {
                 } else if qualified[&(scope.package, path.clone())] == 1 {
                     path
                 } else {
-                    let target = roots[scope.package]
-                        .iter()
-                        .position(|&root| root == scope.root)
-                        .expect("symbol belongs to an indexed Cargo target");
-                    let package = &crates[scope.package];
-                    let kind = if package.library == Some(target) {
-                        "lib"
-                    } else {
-                        "bin"
-                    };
-                    format!("{kind}:{}::{path}", package.targets[target].name)
+                    let target =
+                        target_label(&crates[scope.package], &roots[scope.package], scope.root);
+                    format!("{target}::{path}")
                 };
                 let count = used.entry((scope.package, label.clone())).or_insert(0);
                 *count += 1;
@@ -258,6 +271,19 @@ impl Index {
             })
             .collect()
     }
+}
+
+fn target_label(package: &CrateInput<'_>, roots: &[ScopeId], root: ScopeId) -> String {
+    let target = roots
+        .iter()
+        .position(|&candidate| candidate == root)
+        .expect("symbol belongs to an indexed Cargo target");
+    let kind = if package.library == Some(target) {
+        "lib"
+    } else {
+        "bin"
+    };
+    format!("{kind}:{}", package.targets[target].name)
 }
 
 struct Collect<'a> {
@@ -1414,6 +1440,7 @@ pub(crate) fn analyze(
     thresholds: &EvaluationThresholds,
     unqualified_external: &HashSet<String>,
     host: Option<&Host>,
+    modules: Option<&mut [SymbolModules]>,
 ) -> Vec<CrateDetail> {
     // Cargo target parsing already prunes feature conditions for each package.
     let cfg = &Cfg {
@@ -1473,7 +1500,7 @@ pub(crate) fn analyze(
             }
         }
     }
-    summarize(crates, thresholds, &index, &roots, edges)
+    summarize(crates, thresholds, &index, &roots, edges, modules)
 }
 
 type InternalEdges = BTreeMap<String, BTreeSet<String>>;
@@ -1538,14 +1565,23 @@ fn summarize(
     index: &Index,
     roots: &[Vec<ScopeId>],
     edges: HashSet<(SymbolId, SymbolId)>,
+    mut modules: Option<&mut [SymbolModules]>,
 ) -> Vec<CrateDetail> {
     let mut summaries: Vec<_> = crates.iter().map(|_| PackageSummary::default()).collect();
     let names = index.paths(crates, roots);
 
     for (id, symbol) in index.symbols.iter().enumerate() {
-        if let (Kind::Class(kind), Some(summary)) =
-            (symbol.kind, summaries.get_mut(index.package(id)))
-        {
+        let package = index.package(id);
+        let Some(summary) = summaries.get_mut(package) else {
+            continue;
+        };
+        if let Some(modules) = &mut modules {
+            let path = index.module_path(symbol, &crates[package], &roots[package]);
+            if !path.is_empty() {
+                modules[package].insert(names[id].clone(), path);
+            }
+        }
+        if let Kind::Class(kind) = symbol.kind {
             summary.classes.push(ClassInfo {
                 name: names[id].clone(),
                 kind,
@@ -1659,7 +1695,7 @@ pub(crate) fn legacy<'a>(
         .iter()
         .map(|&(name, files)| ast_input(name, files, packages.clone()))
         .collect();
-    let details = analyze(&inputs, thresholds, external, None);
+    let details = analyze(&inputs, thresholds, external, None, None);
     crates
         .into_iter()
         .map(|(name, _)| name.to_string())

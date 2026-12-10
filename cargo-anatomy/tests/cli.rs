@@ -2052,6 +2052,77 @@ fn keeps_module_definitions_and_imports_separate() {
 }
 
 #[test]
+fn expanded_diagrams_group_symbols_by_defining_module() {
+    let dir = create_workspace(&[
+        (
+            "app",
+            r#"
+                pub struct Root(pub domain::Model);
+                pub fn module_domain() {}
+                pub mod domain;
+                pub mod other { pub trait Item {} }
+                pub mod empty {}
+            "#,
+        ),
+        ("dep", "pub struct External;"),
+    ]);
+    add_dependency(dir.path(), "app", "dep");
+    std::fs::write(
+        dir.path().join("app/src/domain.rs"),
+        r#"
+            pub struct Model(pub model::Record);
+            pub trait Item {}
+            pub const LIMIT: usize = 1;
+            pub fn get_limit() -> usize { LIMIT }
+            pub mod model { pub struct Record(pub dep::External); }
+        "#,
+    )
+    .unwrap();
+
+    let mermaid = diagram(
+        dir.path(),
+        &["-a", "-o", "mermaid", "--show-types-crates-all"],
+    );
+    for line in [
+        r#"        app_Root["Root"]"#,
+        r#"        app_module_domain["module_domain"]"#,
+        r#"        subgraph app_module_domain_2["domain"]"#,
+        r#"            app_Model["Model"]"#,
+        r#"            app_LIMIT["LIMIT"]"#,
+        r#"            app_domain__Item["domain::Item"]"#,
+        r#"            subgraph app_module_domain_2_module_model["model"]"#,
+        r#"                app_Record["Record"]"#,
+        r#"        subgraph app_module_other["other"]"#,
+        r#"            app_other__Item["other::Item"]"#,
+        "    app_Root --> app_Model",
+        "    app_Model --> app_Record",
+        "    app_get_limit --> app_LIMIT",
+        "    app_Record --> dep_External",
+    ] {
+        assert!(mermaid.lines().any(|actual| actual == line), "{mermaid}");
+    }
+    assert!(!mermaid.contains("app_module_empty"), "{mermaid}");
+
+    let dot = diagram(
+        dir.path(),
+        &["--graph=symbols", "-o", "dot", "--show-types-crates", "app"],
+    );
+    for line in [
+        r#"        "app_Root" [label="Root"];"#,
+        "        subgraph cluster_app_module_domain_2 {",
+        r#"            label="domain";"#,
+        r#"            "app_Model" [label="Model"];"#,
+        "            subgraph cluster_app_module_domain_2_module_model {",
+        r#"                label="model";"#,
+        r#"                "app_Record" [label="Record"];"#,
+        r#"    "app_Model" -> "app_Record";"#,
+        r#"    "app_Record" -> "dep";"#,
+    ] {
+        assert!(dot.lines().any(|actual| actual == line), "{dot}");
+    }
+}
+
+#[test]
 fn resolves_same_library_name_using_each_packages_dependency_aliases() {
     let dir = create_workspace(&[
         ("first", "pub struct Mark;"),
@@ -2617,6 +2688,22 @@ fn distinguishes_a_library_and_binary_with_same_named_types() {
         app["details"]["internal_depends_on"]["Binary"],
         serde_json::json!(["bin:app::Shared", "lib:app::Shared"])
     );
+
+    let mermaid = diagram(
+        dir.path(),
+        &["-a", "-o", "mermaid", "--show-types-crates", "app"],
+    );
+    for target in ["bin", "lib"] {
+        let group = format!("        subgraph app_module_{target}_app[\"{target}:app\"]\n");
+        let (_, contents) = mermaid
+            .split_once(&group)
+            .unwrap_or_else(|| panic!("missing {group} in {mermaid}"));
+        let (contents, _) = contents.split_once("        end\n").unwrap();
+        assert!(
+            contents.contains(&format!("            app_{target}_app__Shared")),
+            "{mermaid}"
+        );
+    }
 }
 
 #[test]
