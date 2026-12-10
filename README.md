@@ -145,8 +145,8 @@ are cached and you want to run without network access.
 If A depends on B and B re-exports a type defined by C, the Cargo view draws
 A → B. The source views draw A → C when C is in scope and the reference is
 resolved. When C is outside the selected packages, a reference through B can
-leave A → B labeled `no resolved symbol edge`. A dependency used for re-exports,
-derives, or references inside macro arguments may also have no corresponding
+leave A → B labeled `no resolved symbol edge`. Re-exports, derives, and
+unhandled macro arguments may also leave a dependency without a corresponding
 edge in the symbols view. Use the Cargo view to audit declared dependencies and
 the symbols view to inspect the references found by source analysis.
 
@@ -230,8 +230,10 @@ compiler flags can supply conditions that source analysis cannot determine.
 
 ### Analyzing macro-generated code
 
-`cargo-anatomy` only sees the code that exists in your source files. Dependencies
-introduced by macros are not visible unless you expand them first. You can use
+`cargo-anatomy` reads the condition of `anyhow::ensure!` and the operands of
+unambiguously resolved prelude assertions such as `assert!` and `assert_eq!`.
+These references contribute to the diagrams and metrics. Format arguments and
+arbitrary macro token streams require expansion to see their references. Use
 [`cargo expand`](https://github.com/dtolnay/cargo-expand) to generate expanded
 sources and analyze those instead.
 

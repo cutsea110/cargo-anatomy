@@ -659,8 +659,10 @@ pub fn analyze_package(
     workspace_types: &HashSet<String>,
 ) -> Result<Metrics, Box<dyn std::error::Error>> {
     let host = source::Host::detect();
+    let features = source::default_features(package);
+    let anyhow_aliases = workspace::anyhow_aliases(package, &features, &host);
     let cfg = source::Cfg {
-        features: Some(source::default_features(package)),
+        features: Some(features),
         host: Some(&host),
     };
     let targets = source::parse_targets(package, &cfg)?;
@@ -678,6 +680,7 @@ pub fn analyze_package(
             })
             .collect(),
         dependencies: HashMap::new(),
+        anyhow_aliases,
     };
     Ok(analysis::analyze(
         &[input],
