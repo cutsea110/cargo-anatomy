@@ -1,5 +1,5 @@
 use crate::{layout, CrateDetails, OutputEntry};
-use cargo_anatomy::ClassKind;
+use cargo_anatomy::{AbstractionMeasure, ClassKind};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write;
 
@@ -23,6 +23,8 @@ pub(crate) struct Options<'a> {
     pub(crate) focus: &'a HashSet<String>,
     pub(crate) external_scopes: Option<&'a [String]>,
     pub(crate) host: &'a str,
+    /// The measure of abstraction the node labels show beside `d'`.
+    pub(crate) abstraction: AbstractionMeasure,
 }
 
 struct Node<'a> {
@@ -32,6 +34,7 @@ struct Node<'a> {
     expanded: bool,
     focused: bool,
     classes: HashSet<&'a str>,
+    abstraction: AbstractionMeasure,
 }
 
 impl<'a> Node<'a> {
@@ -40,6 +43,7 @@ impl<'a> Node<'a> {
         id: String,
         expanded: bool,
         focused: bool,
+        abstraction: AbstractionMeasure,
         ids: &mut HashSet<String>,
     ) -> Self {
         let mut symbols = BTreeMap::new();
@@ -66,6 +70,7 @@ impl<'a> Node<'a> {
             expanded,
             focused,
             classes,
+            abstraction,
         }
     }
 
@@ -80,9 +85,14 @@ impl<'a> Node<'a> {
     fn label(&self, newline: &str) -> String {
         let m = &self.entry.metrics;
         let e = &self.entry.evaluation;
+        // The value d' and the evaluations are worked out from, under its own name.
+        let (a, symbol) = match self.abstraction {
+            AbstractionMeasure::A => ("a", "A"),
+            AbstractionMeasure::AUsed => ("a_used", "A_used"),
+        };
         format!(
-            "{}{newline}n={} r={} h={:.2}{newline}ca={} ce={} a={:.2} i={:.2} d'={:.2}{newline}A={:?} H={:?} I={:?} D'={:?}",
-            self.entry.crate_name, m.n, m.r, m.h, m.ca, m.ce, m.a, m.i, m.d_prime, e.a, e.h, e.i, e.d_prime,
+            "{}{newline}n={} r={} h={:.2}{newline}ca={} ce={} {a}={:.2} i={:.2} d'={:.2}{newline}{symbol}={:?} H={:?} I={:?} D'={:?}",
+            self.entry.crate_name, m.n, m.r, m.h, m.ca, m.ce, m.abstraction(self.abstraction), m.i, m.d_prime, e.a, e.h, e.i, e.d_prime,
         )
     }
 
@@ -228,6 +238,7 @@ pub(crate) fn render(
                 id,
                 options.expanded.contains(name) && entry.details.is_some(),
                 options.focus.contains(name),
+                options.abstraction,
                 &mut used,
             )
         })

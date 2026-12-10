@@ -3102,9 +3102,10 @@ fn svg_rejects_diagram_only_options() {
 }
 
 #[test]
-fn scatter_y_selects_abstraction_as_used() {
+fn abstraction_measure_switches_everything_that_follows_from_it() {
     // lib offers one trait among three definitions (A = 0.33), but its only
-    // dependent holds on to the trait (A_used = 1).
+    // dependent holds on to the trait (A_used = 1). With I = 0 that puts lib
+    // far from the main sequence by A and on it by A_used.
     let dir = create_workspace(&[
         (
             "app",
@@ -3116,7 +3117,7 @@ fn scatter_y_selects_abstraction_as_used() {
         ),
     ]);
     add_dependency(dir.path(), "app", "lib");
-    let scatter = |args: &[&str]| -> serde_json::Value {
+    let stdout = |args: &[&str]| -> String {
         let out = cargo_bin_cmd!("cargo-anatomy")
             .args(args)
             .current_dir(dir.path())
@@ -3125,44 +3126,105 @@ fn scatter_y_selects_abstraction_as_used() {
             .get_output()
             .stdout
             .clone();
-        serde_json::from_slice::<serde_json::Value>(&out).unwrap()["scatter"].clone()
+        String::from_utf8(out).unwrap()
     };
+    let report =
+        |args: &[&str]| -> serde_json::Value { serde_json::from_str(&stdout(args)).unwrap() };
 
-    let offered = scatter(&["--scatter-y", "a"]);
-    assert_eq!(offered, scatter(&[]));
-    assert_eq!(offered["y"], "a");
+    // By default, and when asked for, everything is worked out from A.
+    let offered = report(&["--abstraction", "a"]);
+    assert_eq!(offered, report(&[]));
     assert_eq!(
-        offered["points"][0],
+        offered["meta"]["config"]["evaluation"]["abstraction"]["measure"],
+        "a"
+    );
+    let lib = find_package(&offered, "lib");
+    assert!((lib["metrics"]["a"].as_f64().unwrap() - 1.0 / 3.0).abs() < 1e-9);
+    assert_eq!(lib["metrics"]["a_used"], 1.0);
+    assert!((lib["metrics"]["d_prime"].as_f64().unwrap() - 2.0 / 3.0).abs() < 1e-9);
+    assert_eq!(lib["evaluation"]["a"], "mixed");
+    assert_eq!(lib["evaluation"]["d_prime"], "painful");
+    assert_eq!(offered["scatter"]["y"], "a");
+    assert_eq!(
+        offered["scatter"]["points"][0],
         serde_json::json!({ "number": 1, "x": 0.0, "y": 0.33, "evaluation": "painful", "crates": ["lib"] })
     );
 
-    let used = scatter(&["--scatter-y", "a_used"]);
-    assert_eq!(used["y"], "a_used");
+    // With a_used the two measures themselves stay, and the distance, the
+    // evaluations and the scatter follow A_used.
+    let used = report(&["--abstraction", "a_used"]);
+    assert_eq!(used, report(&["--abstraction", "a-used"]));
     assert_eq!(
-        used["points"],
+        used["meta"]["config"]["evaluation"]["abstraction"]["measure"],
+        "a_used"
+    );
+    let lib = find_package(&used, "lib");
+    assert!((lib["metrics"]["a"].as_f64().unwrap() - 1.0 / 3.0).abs() < 1e-9);
+    assert_eq!(lib["metrics"]["a_used"], 1.0);
+    assert_eq!(lib["metrics"]["d_prime"], 0.0);
+    assert_eq!(lib["metrics"]["d"], 0.0);
+    assert_eq!(lib["evaluation"]["a"], "abstract");
+    assert_eq!(lib["evaluation"]["d_prime"], "good");
+    assert_eq!(used["scatter"]["y"], "a_used");
+    assert_eq!(
+        used["scatter"]["points"],
         serde_json::json!([
             { "number": 1, "x": 0.0, "y": 1.0, "evaluation": "good", "crates": ["lib"] },
             { "number": 2, "x": 1.0, "y": 0.0, "evaluation": "good", "crates": ["app"] },
         ])
     );
-    assert_eq!(used["distance"]["mean"], 0.0);
-    assert_eq!(used["distance"]["sigma"], 0.0);
-    assert_eq!(used, scatter(&["--scatter-y", "a-used"]));
+    assert_eq!(used["scatter"]["distance"]["mean"], 0.0);
+    assert_eq!(used["scatter"]["distance"]["sigma"], 0.0);
 
-    let svg = cargo_bin_cmd!("cargo-anatomy")
-        .args(["-o", "svg", "--scatter-y", "a_used"])
+    // The threshold checks read the same distance.
+    cargo_bin_cmd!("cargo-anatomy")
+        .args(["--d-prime-ge", "0.6"])
         .current_dir(dir.path())
         .assert()
-        .success()
-        .get_output()
-        .stdout
-        .clone();
-    let svg = String::from_utf8_lossy(&svg);
+        .failure();
+    cargo_bin_cmd!("cargo-anatomy")
+        .args(["--d-prime-ge", "0.6", "--abstraction", "a_used"])
+        .current_dir(dir.path())
+        .assert()
+        .success();
+
+    // The diagram labels name the measure they show.
+    let mermaid = stdout(&["-o", "mermaid"]);
+    assert!(mermaid.contains("a=0.33 i=0.00 d'=0.67<br/>A=Mixed H=Low I=Stable D'=Painful"));
+    let mermaid = stdout(&["-o", "mermaid", "--abstraction", "a_used"]);
+    assert!(
+        mermaid.contains("a_used=1.00 i=0.00 d'=0.00<br/>A_used=Abstract H=Low I=Stable D'=Good")
+    );
+
+    let svg = stdout(&["-o", "svg", "--abstraction", "a_used"]);
     assert!(svg.contains("<title>1: lib\nI=0.00 A_used=1.00 good</title>"));
     assert!(svg.contains("main sequence (A_used + I = 1)"));
 
+    // The config selects the measure too, and the command line wins over it.
+    std::fs::write(
+        dir.path().join(".anatomy.toml"),
+        "[evaluation.abstraction]\nmeasure = \"a_used\"\n",
+    )
+    .unwrap();
+    assert_eq!(report(&[]), used);
+    assert_eq!(report(&["--abstraction", "a"]), offered);
+    std::fs::write(
+        dir.path().join(".anatomy.toml"),
+        "[evaluation.abstraction]\nmeasure = \"i\"\n",
+    )
+    .unwrap();
     let err = cargo_bin_cmd!("cargo-anatomy")
-        .args(["--scatter-y", "i"])
+        .current_dir(dir.path())
+        .assert()
+        .failure()
+        .get_output()
+        .stderr
+        .clone();
+    assert!(String::from_utf8_lossy(&err).contains("failed to parse config"));
+    std::fs::remove_file(dir.path().join(".anatomy.toml")).unwrap();
+
+    let err = cargo_bin_cmd!("cargo-anatomy")
+        .args(["--abstraction", "i"])
         .current_dir(dir.path())
         .assert()
         .failure()

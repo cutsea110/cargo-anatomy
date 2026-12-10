@@ -8,8 +8,8 @@ mod layout;
 mod scatter;
 
 use cargo_anatomy::{
-    analyze_cargo_packages_for_host, cargo_dependency_graph, crate_target_name, AnalysisHost,
-    CrateDetail, CrateKind,
+    analyze_cargo_packages_for_host, cargo_dependency_graph, crate_target_name, AbstractionMeasure,
+    AnalysisHost, CrateDetail, CrateKind,
 };
 use cargo_metadata::{DependencyKind, Metadata, MetadataCommand, NodeDep, Package, Resolve};
 use clap::{Arg, ArgAction, Command, ValueEnum};
@@ -131,6 +131,11 @@ const CONFIG_TEMPLATE: &str = "# Configuration for cargo-anatomy\n\n\
   abstract_min = 0.7\n\
   # Maximum ratio considered concrete\n\
   concrete_max = 0.3\n\
+  # What stands for abstraction in D, D', the evaluations, the threshold\n\
+  # checks, the diagram labels and the scatter:\n\
+  #   \"a\"       what a package offers: traits / N\n\
+  #   \"a_used\"  what its dependents use: incoming dependencies on traits / all incoming\n\
+  measure = \"a\"\n\
 \n\
   [evaluation.cohesion]\n\
   # Values greater than this are high cohesion\n\
@@ -292,33 +297,17 @@ struct OutputRoot {
 }
 
 /// One package as the scatter places it, with abstraction measured as `y` says.
+/// The analysis worked out the distance and its evaluation with the same measure.
 fn scatter_sample<'a>(
     name: &'a str,
     detail: &CrateDetail,
-    y: scatter::Abstraction,
-    thresholds: &cargo_anatomy::EvaluationThresholds,
+    y: AbstractionMeasure,
 ) -> scatter::Sample<'a> {
-    let metrics = &detail.metrics;
-    let (abstraction, evaluation) = match y {
-        scatter::Abstraction::A => (metrics.a, detail.evaluation.d_prime.clone()),
-        scatter::Abstraction::AUsed => {
-            // Evaluate the distance this scatter shows, with the same thresholds.
-            let d_prime = (metrics.a_used + metrics.i - 1.0).abs();
-            let as_used = cargo_anatomy::Metrics {
-                a: metrics.a_used,
-                d: d_prime / 2f64.sqrt(),
-                d_prime,
-                ..metrics.clone()
-            };
-            let evaluation = cargo_anatomy::evaluate_metrics_with(&as_used, thresholds);
-            (metrics.a_used, evaluation.d_prime)
-        }
-    };
     scatter::Sample {
         name,
-        x: metrics.i,
-        y: abstraction,
-        evaluation,
+        x: detail.metrics.i,
+        y: detail.metrics.abstraction(y),
+        evaluation: detail.evaluation.d_prime.clone(),
         kind: detail.kind,
     }
 }
@@ -327,20 +316,16 @@ fn emit_results(
     mut details: HashMap<String, CrateDetail>,
     name_map: &[(String, String)],
     cycles: Vec<Vec<String>>,
-    (format, scatter_y): (OutputFormat, scatter::Abstraction),
+    format: OutputFormat,
     include_details: bool,
     diagram_options: &diagram::Options<'_>,
     meta: Meta,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let measure = meta.config.evaluation.abstraction.measure;
     let scatter = scatter::build(
-        scatter_y,
+        measure,
         name_map.iter().map(|(crate_name, package_name)| {
-            scatter_sample(
-                package_name,
-                &details[crate_name],
-                scatter_y,
-                &meta.config.evaluation,
-            )
+            scatter_sample(package_name, &details[crate_name], measure)
         }),
     );
     let crates = name_map
@@ -562,12 +547,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .default_value("types"),
         )
         .arg(
-            Arg::new("scatter-y")
-                .long("scatter-y")
-                .help("Measure of abstraction on the vertical axis of the scatter, in the scatter data of JSON and YAML and in -o svg")
-                .value_name("METRIC")
-                .value_parser(clap::value_parser!(scatter::Abstraction))
-                .default_value("a"),
+            Arg::new("abstraction")
+                .long("abstraction")
+                .help("What stands for abstraction in D, D', the evaluations, the threshold checks, the diagram labels and the scatter. Overrides evaluation.abstraction.measure of the config [default: a]")
+                .value_name("MEASURE")
+                .value_parser(clap::builder::PossibleValuesParser::new([
+                    clap::builder::PossibleValue::new("a")
+                        .help("Abstraction a package offers: traits / N"),
+                    clap::builder::PossibleValue::new("a_used").alias("a-used").help(
+                        "Abstraction as dependents use it: incoming dependencies on traits / all incoming",
+                    ),
+                ])),
         )
         .arg(
             Arg::new("config")
@@ -657,9 +647,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .collect();
     let format = *matches.get_one::<OutputFormat>("output").unwrap();
     let graph_kind = *matches.get_one::<GraphKind>("graph").unwrap();
-    let scatter_y = *matches
-        .get_one::<scatter::Abstraction>("scatter-y")
-        .unwrap();
     if !matches!(graph_kind, GraphKind::Types) && !matches!(format, OutputFormat::Diagram(_)) {
         return Err(cargo_anatomy::error_with_location(
             "--graph cargo and --graph symbols require -o dot or -o mermaid",
@@ -696,7 +683,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let d_prime_ge = matches.get_one::<f64>("d-prime-ge").copied();
 
     let metadata = read_metadata(manifest_path, include_external)?;
-    let config_used = if let Some(path) = matches.get_one::<PathBuf>("config") {
+    let mut config_used = if let Some(path) = matches.get_one::<PathBuf>("config") {
         read_config(path)?
     } else {
         let default = Path::new(&metadata.workspace_root).join(".anatomy.toml");
@@ -706,6 +693,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             cargo_anatomy::Config::default()
         }
     };
+    // The command line wins over the config, and the output reports what was used.
+    match matches.get_one::<String>("abstraction").map(String::as_str) {
+        Some("a") => config_used.evaluation.abstraction.measure = AbstractionMeasure::A,
+        Some(_) => config_used.evaluation.abstraction.measure = AbstractionMeasure::AUsed,
+        None => {}
+    }
     let eval_thresholds = &config_used.evaluation;
     info!(
         "found {} workspace members",
@@ -782,7 +775,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         details_map,
         &name_map,
         cycles,
-        (format, scatter_y),
+        format,
         include_details,
         &diagram::Options {
             graph,
@@ -790,6 +783,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             focus: &focus,
             external_scopes: include_external.then_some(&raw_external_scopes),
             host: host.triple().unwrap_or(&build_platform),
+            abstraction: config_used.evaluation.abstraction.measure,
         },
         Meta {
             cargo_anatomy: ToolInfo {

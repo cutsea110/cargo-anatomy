@@ -1,45 +1,29 @@
 //! The scatter of instability against abstraction: its data, which is part of
 //! the JSON and YAML output, and the SVG drawn from that data alone.
-use cargo_anatomy::{CrateKind, DistanceEval};
-use clap::ValueEnum;
+use cargo_anatomy::{AbstractionMeasure, CrateKind, DistanceEval};
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::fmt::Write;
 
-/// The measure of abstraction on the vertical axis.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, ValueEnum)]
-pub(crate) enum Abstraction {
-    /// Abstraction a package offers: traits / N
-    #[serde(rename = "a")]
-    #[value(name = "a")]
-    A,
-    /// Abstraction as dependents use it: incoming dependencies on traits / all incoming
-    #[serde(rename = "a_used")]
-    #[value(name = "a_used", alias = "a-used")]
-    AUsed,
+fn symbol(y: AbstractionMeasure) -> &'static str {
+    match y {
+        AbstractionMeasure::A => "A",
+        AbstractionMeasure::AUsed => "A_used",
+    }
 }
 
-impl Abstraction {
-    fn symbol(self) -> &'static str {
-        match self {
-            Self::A => "A",
-            Self::AUsed => "A_used",
-        }
+fn title(y: AbstractionMeasure) -> &'static str {
+    match y {
+        AbstractionMeasure::A => "Instability and abstraction of each package",
+        AbstractionMeasure::AUsed => "Instability and abstraction as used of each package",
     }
+}
 
-    fn title(self) -> &'static str {
-        match self {
-            Self::A => "Instability and abstraction of each package",
-            Self::AUsed => "Instability and abstraction as used of each package",
-        }
-    }
-
-    fn axis(self) -> &'static str {
-        match self {
-            Self::A => "Abstraction A = traits / N",
-            Self::AUsed => {
-                "Abstraction as used A_used = incoming dependencies on traits / all incoming"
-            }
+fn axis(y: AbstractionMeasure) -> &'static str {
+    match y {
+        AbstractionMeasure::A => "Abstraction A = traits / N",
+        AbstractionMeasure::AUsed => {
+            "Abstraction as used A_used = incoming dependencies on traits / all incoming"
         }
     }
 }
@@ -49,8 +33,8 @@ impl Abstraction {
 pub(crate) struct Scatter {
     /// The metric on the horizontal axis.
     x: &'static str,
-    /// The metric on the vertical axis.
-    y: Abstraction,
+    /// The metric on the vertical axis: the measure of abstraction in use.
+    y: AbstractionMeasure,
     /// How the workspace members lie around the main sequence.
     distance: Distance,
     /// The analyzed packages, one point per place.
@@ -103,7 +87,10 @@ impl Sample<'_> {
     }
 }
 
-pub(crate) fn build<'a>(y: Abstraction, samples: impl IntoIterator<Item = Sample<'a>>) -> Scatter {
+pub(crate) fn build<'a>(
+    y: AbstractionMeasure,
+    samples: impl IntoIterator<Item = Sample<'a>>,
+) -> Scatter {
     let mut places: BTreeMap<(i64, i64), Vec<Sample<'a>>> = BTreeMap::new();
     let (mut n, mut sum, mut squares) = (0usize, 0.0, 0.0);
     for sample in samples {
@@ -325,7 +312,7 @@ fn key_columns(points: &[Point]) -> Vec<Vec<(Option<usize>, &str)>> {
 /// Draws the scatter as a standalone SVG document.
 pub(crate) fn svg(scatter: &Scatter) -> String {
     let points = &scatter.points;
-    let (title, symbol) = (scatter.y.title(), scatter.y.symbol());
+    let (title, symbol) = (title(scatter.y), symbol(scatter.y));
     let labels = place_labels(points);
     let columns = key_columns(points);
     let number_width = CHAR * points.len().to_string().len() as f64 + 8.0;
@@ -456,7 +443,7 @@ pub(crate) fn svg(scatter: &Scatter) -> String {
         o,
         r#"<text fill="{INK}" font-size="12" text-anchor="middle" transform="translate(18 {:.1}) rotate(-90)">{}</text>"#,
         TOP + PLOT / 2.0,
-        scatter.y.axis()
+        axis(scatter.y)
     );
     // Draw the big (shared) points first, so a small one beside them stays on top.
     let mut order: Vec<usize> = (0..points.len()).collect();
@@ -501,8 +488,8 @@ pub(crate) fn svg(scatter: &Scatter) -> String {
         lx - 6.0,
         ly,
         match scatter.y {
-            Abstraction::A => "D′ evaluation".to_string(),
-            Abstraction::AUsed => format!("D′ evaluation with {symbol}"),
+            AbstractionMeasure::A => "D′ evaluation".to_string(),
+            AbstractionMeasure::AUsed => format!("D′ evaluation with {symbol}"),
         }
     );
     ly += 18.0;
@@ -598,8 +585,8 @@ pub(crate) fn svg(scatter: &Scatter) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{build, key_columns, place_labels, svg, Abstraction, Sample, Scatter, PLOT, ROW};
-    use cargo_anatomy::{CrateKind, DistanceEval};
+    use super::{build, key_columns, place_labels, svg, Sample, Scatter, PLOT, ROW};
+    use cargo_anatomy::{AbstractionMeasure as Abstraction, CrateKind, DistanceEval};
 
     fn scatter_of(y: Abstraction, crates: &[(&str, f64, f64, DistanceEval, CrateKind)]) -> Scatter {
         build(

@@ -1413,6 +1413,7 @@ impl PackageSummary {
             self.efferent.len(),
             self.traits,
             self.incoming,
+            thresholds.abstraction.measure,
         );
         let evaluation = evaluate_metrics_with(&metrics, thresholds);
         let internal = |edges: InternalEdges| {

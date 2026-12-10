@@ -135,10 +135,26 @@ pub struct Metrics {
     pub a_used: f64,
     /// Instability ratio `ce / (ce + ca)`.
     pub i: f64,
-    /// Distance from the main sequence.
+    /// Distance from the main sequence, with abstraction measured as the
+    /// evaluation settings say ([`AbstractionThresholds::measure`]).
     pub d: f64,
-    /// Normalised distance from the main sequence.
+    /// Normalised distance from the main sequence, with the same measure.
     pub d_prime: f64,
+}
+
+/// What stands for abstraction in the distance from the main sequence and in
+/// everything that follows from it: `d`, `d_prime`, the evaluations, the
+/// threshold checks, the diagram labels and the scatter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+pub enum AbstractionMeasure {
+    /// Abstraction a package offers: traits / N ([`Metrics::a`]).
+    #[default]
+    #[serde(rename = "a")]
+    A,
+    /// Abstraction as dependents use it: incoming dependencies on traits / all
+    /// incoming ([`Metrics::a_used`]).
+    #[serde(rename = "a_used")]
+    AUsed,
 }
 
 /// Incoming dependencies of a crate, counted as pairs of an external definition
@@ -152,6 +168,14 @@ pub(crate) struct IncomingCounts {
 }
 
 impl Metrics {
+    /// The abstraction of the crate as `measure` takes it.
+    pub fn abstraction(&self, measure: AbstractionMeasure) -> f64 {
+        match measure {
+            AbstractionMeasure::A => self.a,
+            AbstractionMeasure::AUsed => self.a_used,
+        }
+    }
+
     fn from_counts(
         n: usize,
         r: usize,
@@ -159,6 +183,7 @@ impl Metrics {
         ce: usize,
         traits: usize,
         incoming: IncomingCounts,
+        measure: AbstractionMeasure,
     ) -> Self {
         let (h, a) = if n == 0 {
             (0.0, 0.0)
@@ -170,11 +195,14 @@ impl Metrics {
         } else {
             ce as f64 / (ca + ce) as f64
         };
-        let d_prime = (a + i - 1.0).abs();
         let a_used = if incoming.all == 0 {
             a
         } else {
             incoming.on_traits as f64 / incoming.all as f64
+        };
+        let d_prime = match measure {
+            AbstractionMeasure::A => (a + i - 1.0).abs(),
+            AbstractionMeasure::AUsed => (a_used + i - 1.0).abs(),
         };
         Self {
             n,
@@ -292,12 +320,16 @@ pub struct Config {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct AbstractionThresholds {
-    /// Minimum ratio of traits considered abstract.
+    /// Minimum abstraction considered abstract.
     #[serde(default = "default_abstract_min")]
     pub abstract_min: f64,
-    /// Maximum ratio of traits considered concrete.
+    /// Maximum abstraction considered concrete.
     #[serde(default = "default_concrete_max")]
     pub concrete_max: f64,
+    /// What stands for abstraction: it is classified with the two thresholds
+    /// above and it gives the distance from the main sequence.
+    #[serde(default)]
+    pub measure: AbstractionMeasure,
 }
 
 fn default_abstract_min() -> f64 {
@@ -313,6 +345,7 @@ impl Default for AbstractionThresholds {
         Self {
             abstract_min: default_abstract_min(),
             concrete_max: default_concrete_max(),
+            measure: AbstractionMeasure::default(),
         }
     }
 }
@@ -407,9 +440,10 @@ pub fn evaluate_metrics(m: &Metrics) -> Evaluation {
 
 /// Evaluate metrics using custom thresholds.
 pub fn evaluate_metrics_with(m: &Metrics, t: &EvaluationThresholds) -> Evaluation {
-    let a_label = if m.a >= t.abstraction.abstract_min {
+    let a = m.abstraction(t.abstraction.measure);
+    let a_label = if a >= t.abstraction.abstract_min {
         AbstractionEval::Abstract
-    } else if m.a <= t.abstraction.concrete_max {
+    } else if a <= t.abstraction.concrete_max {
         AbstractionEval::Concrete
     } else {
         AbstractionEval::Mixed
@@ -432,7 +466,7 @@ pub fn evaluate_metrics_with(m: &Metrics, t: &EvaluationThresholds) -> Evaluatio
     let d_label = if m.d_prime <= t.distance.good_max {
         DistanceEval::Good
     } else if m.d_prime >= t.distance.bad_min {
-        if m.a + m.i - 1.0 >= 0.0 {
+        if a + m.i - 1.0 >= 0.0 {
             DistanceEval::Useless
         } else {
             DistanceEval::Painful

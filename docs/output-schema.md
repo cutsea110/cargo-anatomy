@@ -40,8 +40,15 @@ fallback platform.
 | `a`     | Abstraction ratio, calculated as the number of traits divided by `N`. |
 | `a_used` | Abstraction as dependents use it: of the incoming dependencies (pairs of a counted definition in another analyzed package and the counted definition here it depends on), the share whose target is a trait. Equals `a` when nothing depends on the package. |
 | `i`     | Instability: `Ce / (Ce + Ca)`. |
-| `d`     | Distance from the main sequence: `|A + I - 1| / sqrt(2)`. |
-| `d_prime` | Normalized distance from the main sequence: `|A + I - 1|`. |
+| `d`     | Distance from the main sequence: `|A + I - 1| / sqrt(2)`, where `A` is the measure of abstraction in use (see below). |
+| `d_prime` | Normalized distance from the main sequence: `|A + I - 1|`, with the same measure. |
+
+The measure of abstraction in use is `a` by default and `a_used` with
+`--abstraction a_used` or `measure = "a_used"` under `[evaluation.abstraction]`
+in the configuration. It decides `d`, `d_prime`, the `a` and `d_prime`
+evaluations, the threshold checks, the diagram labels and the `scatter`
+object. `a` and `a_used` themselves are reported either way, and
+`meta.config.evaluation.abstraction.measure` records the measure used.
 
 ## Evaluation Object
 
@@ -49,7 +56,7 @@ The results also include qualitative labels derived from the metrics:
 
 | Field | Description |
 |-------|-------------|
-| `a` | "abstract", "mixed" or "concrete" depending on the abstraction ratio. |
+| `a` | "abstract", "mixed" or "concrete" depending on the measure of abstraction in use. |
 | `h` | "high" or "low" relational cohesion. |
 | `i` | "stable", "moderate" or "unstable" based on instability. |
 | `d_prime` | "good", "balanced", "painful" or "useless" depending on the normalized distance. |
@@ -62,13 +69,13 @@ is everything `-o svg` draws: the SVG output is made from this object alone.
 | Field | Description |
 |-------|-------------|
 | `x` | Metric on the horizontal axis, `i`. |
-| `y` | Measure of abstraction on the vertical axis: `a`, or `a_used` with `--scatter-y a_used`. |
+| `y` | Measure of abstraction on the vertical axis, the one in use: `a` or `a_used`. |
 | `distance` | How the workspace members lie around the main sequence, see below. |
 | `points` | One entry per place in the scatter, ordered by `x`, then `y`. |
 
-`--scatter-y` selects the whole object: the places, the evaluations and the
-statistics all follow the chosen measure, written `y` below. The `metrics` and
-`evaluation` of each crate are not affected.
+The places, the evaluations and the statistics follow the measure of
+abstraction in use, written `y` below, like the `d`, `d_prime` and `evaluation`
+of each crate.
 
 `distance` describes the signed distance `y + i - 1`, which is negative on the
 side of the zone of pain and positive on the side of the zone of uselessness.
@@ -87,7 +94,7 @@ instability and abstraction are equal to two decimals.
 |-------|-------------|
 | `number` | Number of the point in the picture, starting at 1. |
 | `x`, `y` | Instability and the chosen measure of abstraction, rounded to two decimals. |
-| `evaluation` | "good", "balanced", "painful" or "useless" for the distance `|y + i - 1|`, with the distance thresholds of the configuration. With `y` = `a` it is the `d_prime` evaluation of the packages. If rounding joined packages with different evaluations, that of the package farthest from the main sequence. |
+| `evaluation` | "good", "balanced", "painful" or "useless" for the distance `|y + i - 1|`, with the distance thresholds of the configuration. It is the `d_prime` evaluation of the packages. If rounding joined packages with different evaluations, that of the package farthest from the main sequence. |
 | `crates` | Names of the packages at the point, sorted. |
 
 ## Details Object
@@ -121,7 +128,7 @@ The following is a shortened example after running `cargo anatomy -a | jq`:
     "cargo-anatomy": { "version": "0.7.0", "target": "linux/x86_64" },
     "config": {
       "evaluation": {
-        "abstraction": { "abstract_min": 0.7, "concrete_max": 0.3 },
+        "abstraction": { "abstract_min": 0.7, "concrete_max": 0.3, "measure": "a" },
         "cohesion": { "high_gt": 1.0 },
         "instability": { "unstable_min": 0.7, "stable_max": 0.3 },
         "distance": { "good_max": 0.4, "bad_min": 0.6 }

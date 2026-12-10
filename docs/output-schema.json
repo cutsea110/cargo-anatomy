@@ -109,7 +109,7 @@
       "description": "Instability against abstraction for every analyzed package, as -o svg draws it",
       "properties": {
         "x": { "type": "string", "enum": ["i"], "description": "Metric on the horizontal axis" },
-        "y": { "type": "string", "enum": ["a", "a_used"], "description": "Measure of abstraction on the vertical axis, selected with --scatter-y" },
+        "y": { "type": "string", "enum": ["a", "a_used"], "description": "Measure of abstraction on the vertical axis: the one in use" },
         "distance": {
           "type": "object",
           "description": "Statistics of the signed distance y + x - 1 over the workspace members",
@@ -197,9 +197,10 @@
       "type": "object",
       "properties": {
         "abstract_min": { "type": "number" },
-        "concrete_max": { "type": "number" }
+        "concrete_max": { "type": "number" },
+        "measure": { "type": "string", "enum": ["a", "a_used"], "description": "What stands for abstraction in d, d_prime, the evaluations and the scatter" }
       },
-      "required": ["abstract_min", "concrete_max"],
+      "required": ["abstract_min", "concrete_max", "measure"],
       "additionalProperties": false
     },
     "CohesionThresholds": {

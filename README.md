@@ -31,10 +31,12 @@ macros appear in source dependency details and in the symbols view.
 - **Ca** counts distinct eligible definitions in other analyzed packages that depend on eligible definitions here.
 - **Ce** counts distinct eligible definitions here that depend on eligible definitions in any other analyzed package.
 - **A** is the number of traits divided by `N`.
-- **A used** (`a_used`) is abstraction as dependents use it: of the incoming dependencies, counted as pairs of a definition in another analyzed package and the definition here it depends on, the share whose target is a trait. Where **A** counts the abstractions a package offers, **A used** counts the ones its dependents hold on to, so like **I** it depends on the packages analyzed together. It equals **A** when nothing depends on the package. Evaluations, threshold checks and diagrams keep using **A**.
+- **A used** (`a_used`) is abstraction as dependents use it: of the incoming dependencies, counted as pairs of a definition in another analyzed package and the definition here it depends on, the share whose target is a trait. Where **A** counts the abstractions a package offers, **A used** counts the ones its dependents hold on to, so like **I** it depends on the packages analyzed together. It equals **A** when nothing depends on the package.
 - **I** — instability: `I = Ce / (Ce + Ca)`.
 - **D** — distance from the main sequence: `D = |A + I - 1| / sqrt(2)`.
 - **D'** — normalized distance from the main sequence: `D' = |A + I - 1|`.
+
+**A** in the distance is the measure of abstraction in use. By default it is **A** itself. With `--abstraction a_used`, or `measure = "a_used"` under `[evaluation.abstraction]` in the configuration, **A used** takes its place in everything that follows from it: `d`, `d_prime`, the `a` and `d_prime` evaluations, the `--d-prime-*` threshold checks, the diagram labels (which then show `a_used=` and `A_used=`) and the scatter. The values `a` and `a_used` themselves are reported either way, and `meta.config` records the measure used. The command line wins over the configuration.
 
 Each source contributes at most once to the relevant coupling count, even if
 it refers to several external definitions or packages.
@@ -42,7 +44,7 @@ it refers to several external definitions or packages.
 ## Evaluation
 Each metric is also mapped to a qualitative label. These labels are assigned using the following thresholds:
 
-- **A (abstraction)**: ≥ 0.7 is `abstract`, ≤ 0.3 is `concrete`, otherwise `mixed`.
+- **A (abstraction, by the measure in use)**: ≥ 0.7 is `abstract`, ≤ 0.3 is `concrete`, otherwise `mixed`.
 - **H (cohesion)**: > 1.0 is `high`, otherwise `low`.
 - **I (instability)**: ≥ 0.7 is `unstable`, ≤ 0.3 is `stable`, otherwise `moderate`.
 - **D' (normalized distance)**:
@@ -88,8 +90,8 @@ cargo anatomy -o mermaid
 cargo anatomy -a -o mermaid --focus my-crate
 # Draw the scatter of instability against abstraction as an SVG image
 cargo anatomy -o svg > scatter.svg
-# The same with abstraction as dependents use it on the vertical axis
-cargo anatomy -o svg --scatter-y a_used > scatter-used.svg
+# Work everything out from abstraction as dependents use it, here the scatter
+cargo anatomy -o svg --abstraction a_used > scatter-used.svg
 
 # Fail if metrics violate thresholds (experimental)
 cargo anatomy --h-lt 1.1 --d-prime-ge 0.9
@@ -204,16 +206,16 @@ sequence `A + I = 1` as the diagonal. The image is a standalone SVG file.
 - With `-x`, external packages are drawn too, but σ and the mean still cover
   workspace members only.
 
-`--scatter-y a_used` puts **A used** on the vertical axis in place of **A**.
-The places, the mean, σ and the evaluation of each mark then follow the
-distance `|A used + I - 1|`, judged with the same distance thresholds. This
-shows how the packages lie when abstraction is measured by what their
-dependents hold on to. The metrics and evaluations of the crates elsewhere in
-the output keep using **A**.
+The vertical axis is the measure of abstraction in use. With
+`--abstraction a_used` it is **A used**, and the places, the mean, σ and the
+evaluation of each mark follow the distance `|A used + I - 1|`, like the
+metrics and evaluations of the crates in the rest of the output. This shows how
+the packages lie when abstraction is measured by what their dependents hold on
+to.
 
 The picture is drawn from the `scatter` object of the JSON and YAML output and
 from nothing else, so the same numbers, places and statistics are available to
-other tools, and `--scatter-y` selects that object in every format. `--graph cargo`, `--graph symbols` and `--focus` are rejected with
+other tools. `--graph cargo`, `--graph symbols` and `--focus` are rejected with
 `-o svg`, and `--show-types-crates` has no effect on it.
 
 ### Source and dependency resolution
@@ -264,7 +266,7 @@ See [docs/output-schema.md](https://github.com/cutsea110/cargo-anatomy/blob/main
   "cargo-anatomy": { "version": "0.7.1", "target": "linux/x86_64" },
     "config": {
       "evaluation": {
-        "abstraction": { "abstract_min": 0.7, "concrete_max": 0.3 },
+        "abstraction": { "abstract_min": 0.7, "concrete_max": 0.3, "measure": "a" },
         "cohesion": { "high_gt": 1.0 },
         "instability": { "unstable_min": 0.7, "stable_max": 0.3 },
         "distance": { "good_max": 0.4, "bad_min": 0.6 }
@@ -327,6 +329,7 @@ Enable `RUST_LOG=info` to see progress logs during analysis.
   [evaluation.abstraction]
   abstract_min = 0.7   # minimum ratio considered abstract
   concrete_max = 0.3   # maximum ratio considered concrete
+  measure = "a"        # what stands for abstraction: "a" or "a_used"
 
   [evaluation.cohesion]
   high_gt = 1.0        # values greater than this are high cohesion
