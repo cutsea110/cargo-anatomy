@@ -2,6 +2,17 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.10.2] - 2026-12-10
+
+### Added
+
+- Add `--abstraction <a|a_used>` and the config setting `measure` under `[evaluation.abstraction]` to choose what stands for abstraction. Everything that follows from it uses the chosen measure: `d`, `d_prime`, the `a` and `d_prime` evaluations, the `--d-prime-*` threshold checks, the diagram labels (which show `a_used=` and `A_used=` with `a_used`) and the scatter. `a` and `a_used` themselves are reported either way. The default is `a`, the command line wins over the config, and `meta.config.evaluation.abstraction.measure` records the measure used.
+
+### Changed
+
+- **Breaking:** Remove `--scatter-y`. Use `--abstraction`, which selects the measure for the scatter together with the rest of the output.
+- **Breaking:** `AbstractionThresholds` has the new public field `measure`, and `meta.config.evaluation.abstraction` of the JSON and YAML output has the new required key `measure`.
+
 ## [0.10.1] - 2026-12-10
 
 ### Added
