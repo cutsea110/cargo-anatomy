@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Fixed
+
+- Count references in `anyhow::ensure!` conditions and in the operands of prelude assertions when their names are unambiguous.
+
 ## [0.10.2] - 2026-12-10
 
 ### Added

@@ -648,6 +648,118 @@ fn mermaid_edge_couples() {
 }
 
 #[test]
+fn counts_known_macro_operands_as_source_references() {
+    let ws = create_workspace(&[
+        (
+            "app",
+            r#"
+            use errors::ensure as guard;
+
+            pub struct Adapter;
+            impl Adapter {
+                pub fn set() { guard!(checks::condition()); }
+            }
+
+            pub fn compare() {
+                assert_eq!(checks::left(), checks::right());
+            }
+
+            pub fn check() {
+                errors::ensure!({
+                    let valid = checks::condition();
+                    valid
+                });
+            }
+
+            pub fn quoted() -> &'static str {
+                stringify!(checks::ignored())
+            }
+
+            mod custom {
+                macro_rules! assert {
+                    ($($args:tt)*) => {};
+                }
+                pub mod nested {
+                    pub fn shadowed() { assert!(checks::ignored()); }
+                }
+            }
+
+            mod shadowed {
+                mod errors {
+                    macro_rules! ensure {
+                        ($($args:tt)*) => {};
+                    }
+                    pub(super) use ensure;
+                }
+                pub fn call() { errors::ensure!(checks::ignored()); }
+            }
+
+            pub fn block_local() {
+                guard!({
+                    mod checks { pub fn condition() -> bool { true } }
+                    checks::condition()
+                });
+            }
+            "#,
+        ),
+        (
+            "checks",
+            r#"
+            pub fn condition() -> bool { true }
+            pub fn left() -> u8 { 1 }
+            pub fn right() -> u8 { 1 }
+            pub fn ignored() -> bool { true }
+            "#,
+        ),
+        (
+            "anyhow",
+            r#"
+            #[macro_export]
+            macro_rules! ensure {
+                ($condition:expr) => { if !$condition { return; } };
+            }
+            "#,
+        ),
+    ]);
+    let root = ws.path();
+    std::fs::write(
+        root.join("Cargo.toml"),
+        r#"[workspace]
+members = ["app", "checks"]
+exclude = ["anyhow"]
+"#,
+    )
+    .unwrap();
+    add_dependency(root, "app", "checks");
+    writeln!(
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(root.join("app/Cargo.toml"))
+            .unwrap(),
+        r#"errors = {{ package = "anyhow", path = "../anyhow" }}"#,
+    )
+    .unwrap();
+
+    for args in [&[][..], &["-x"][..]] {
+        let report = json_report(root, args);
+        let app = find_package(&report, "app");
+        let edges = &app["details"]["external_depends_on"];
+        for source in ["Adapter", "check"] {
+            assert_eq!(edges[source]["checks"], serde_json::json!(["condition"]));
+        }
+        assert_eq!(
+            edges["compare"]["checks"],
+            serde_json::json!(["left", "right"])
+        );
+        for source in ["quoted", "shadowed", "call", "block_local"] {
+            assert!(edges[source]["checks"].is_null(), "{edges}");
+        }
+        assert_eq!(app["metrics"]["ce"], 3);
+        assert_eq!(find_package(&report, "checks")["metrics"]["ca"], 3);
+    }
+}
+
+#[test]
 fn compares_cargo_dependencies_with_source_uses() {
     let ws = create_workspace(&[
         (

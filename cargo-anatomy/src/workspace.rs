@@ -49,20 +49,21 @@ pub fn analyze_cargo_packages_for_host(
         .collect();
 
     let manifests = ManifestGraph::new(&packages, host);
-    let features = manifests.features(&packages);
+    let mut features = manifests.features(&packages);
+    for (package, features) in packages.iter().zip(&mut features) {
+        if let Some(node) = resolved.get(&package.id) {
+            *features = node.features.iter().map(ToString::to_string).collect();
+        }
+    }
     let names = package_names(&packages);
     let parsed: Vec<_> = packages
         .iter()
         .zip(&features)
         .map(|(package, features)| {
-            let features = resolved
-                .get(&package.id)
-                .map(|node| node.features.iter().map(ToString::to_string).collect())
-                .unwrap_or_else(|| features.clone());
             parse_targets(
                 package,
                 &Cfg {
-                    features: Some(features),
+                    features: Some(features.clone()),
                     host: Some(host),
                 },
             )
@@ -93,6 +94,7 @@ pub fn analyze_cargo_packages_for_host(
             } else {
                 manifests.dependencies(index, &packages, &features[index])
             },
+            anyhow_aliases: anyhow_aliases(package, &features[index], host),
         })
         .collect();
 
@@ -272,6 +274,27 @@ fn dependency_enabled(
                 feature.strip_prefix("dep:") == Some(name)
                     || feature.split_once('/').is_some_and(|(dep, _)| dep == name)
             })
+}
+
+pub(crate) fn anyhow_aliases(
+    package: &Package,
+    features: &HashSet<String>,
+    host: &Host,
+) -> Vec<String> {
+    package
+        .dependencies
+        .iter()
+        .filter(|dep| {
+            dep.name == "anyhow"
+                && dep.kind == DependencyKind::Normal
+                && dep
+                    .target
+                    .as_ref()
+                    .is_none_or(|platform| host.matches(&platform.to_string()))
+                && dependency_enabled(package, dep, features)
+        })
+        .map(|dep| dep.rename.as_deref().unwrap_or("anyhow").replace('-', "_"))
+        .collect()
 }
 
 fn unambiguous_dependencies(

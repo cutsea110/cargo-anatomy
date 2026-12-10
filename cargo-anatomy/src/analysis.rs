@@ -1,4 +1,4 @@
-use crate::source::{item_attrs, Cfg, Host};
+use crate::source::{item_attrs, prune_expr, Cfg, Host};
 use crate::{
     evaluate_metrics_with, ClassInfo, ClassKind, CrateDetail, CrateKind, EvaluationThresholds,
     IncomingCounts, Metrics,
@@ -16,6 +16,7 @@ pub(crate) struct CrateInput<'a> {
     pub(crate) targets: Vec<TargetInput<'a>>,
     pub(crate) library: Option<usize>,
     pub(crate) dependencies: HashMap<String, usize>,
+    pub(crate) anyhow_aliases: Vec<String>,
 }
 
 pub(crate) struct TargetInput<'a> {
@@ -100,6 +101,7 @@ struct Index {
     blocks: HashMap<*const syn::Block, ScopeId>,
     bare_patterns: HashSet<SymbolId>,
     unit_variants: HashMap<SymbolId, HashSet<String>>,
+    anyhow_roots: HashSet<ScopeId>,
     // The standalone API receives a set of external type names without Cargo identities.
     unqualified_external: HashMap<String, SymbolId>,
 }
@@ -127,8 +129,9 @@ impl Index {
                     .collect()
             })
             .collect();
+        let mut anyhow_stub = None;
         for (package, input) in crates.iter().enumerate() {
-            let externs: HashMap<_, _> = input
+            let mut externs: HashMap<_, _> = input
                 .dependencies
                 .iter()
                 .filter_map(|(name, &dependency)| {
@@ -136,6 +139,12 @@ impl Index {
                     Some((name.clone(), roots[dependency][library]))
                 })
                 .collect();
+            for alias in &input.anyhow_aliases {
+                let root = *externs.entry(alias.clone()).or_insert_with(|| {
+                    *anyhow_stub.get_or_insert_with(|| index.unselected_anyhow(crates.len() + 1))
+                });
+                index.anyhow_roots.insert(root);
+            }
             for (target, &root) in roots[package].iter().enumerate() {
                 index.scopes[root].externs = externs.clone();
                 if let Some(library) = input.library.filter(|&library| library != target) {
@@ -155,6 +164,27 @@ impl Index {
             }
         }
         (index, roots)
+    }
+
+    // Give the resolver a binding for ensure! when Cargo knows the crate
+    // but its source is outside the packages selected for the graph.
+    fn unselected_anyhow(&mut self, package: usize) -> ScopeId {
+        let root = self.scopes.len();
+        self.scopes.push(Scope {
+            package,
+            root,
+            module: root,
+            ..Scope::default()
+        });
+        let symbol = self.add_symbol(root, "ensure".into(), Kind::Class(ClassKind::Macro));
+        self.scopes[root].members.insert(
+            "ensure".into(),
+            vec![Member {
+                binding: Binding::Symbol(symbol),
+                public: true,
+            }],
+        );
+        root
     }
 
     fn add_symbol(&mut self, scope: ScopeId, name: String, kind: Kind) -> SymbolId {
@@ -496,6 +526,44 @@ impl Resolver<'_> {
             }
             _ => None,
         }
+    }
+
+    fn macro_operands(&self, scope: ScopeId, path: &syn::Path) -> Option<usize> {
+        if let Some(id) = self.symbol(scope, path, Namespace::Macro) {
+            let symbol = &self.0.symbols[id];
+            let root = self.0.scopes[symbol.scope].root;
+            return (symbol.kind.namespace(Namespace::Macro)
+                && symbol.name == "ensure"
+                && self.0.anyhow_roots.contains(&root))
+            .then_some(1);
+        }
+        let name = ident(path.get_ident()?);
+        let count = match name.as_str() {
+            "assert" | "debug_assert" => 1,
+            "assert_eq" | "assert_ne" | "debug_assert_eq" | "debug_assert_ne" => 2,
+            _ => return None,
+        };
+        // An import of a macro outside the graph may be unresolved. Also
+        // check containing modules for textually scoped macro_rules names.
+        let scopes = std::iter::successors(Some(scope), |&id| {
+            let scope = &self.0.scopes[id];
+            scope.lexical_parent.or(scope.module_parent)
+        });
+        for id in scopes {
+            let scope = &self.0.scopes[id];
+            if scope.imports.contains_key(&name)
+                || !scope.globs.is_empty()
+                || scope.members.get(&name).is_some_and(|members| {
+                    members.iter().any(|member| match member.binding {
+                        Binding::Symbol(id) => self.0.symbols[id].kind.namespace(Namespace::Macro),
+                        Binding::Module(_) => false,
+                    })
+                })
+            {
+                return None;
+            }
+        }
+        Some(count)
     }
 
     fn resolve(
@@ -1194,6 +1262,14 @@ impl<'ast> Visit<'ast> for References<'_> {
         let previous = self.scope;
         if let Some(&scope) = self.resolver.0.blocks.get(&(block as *const syn::Block)) {
             self.scope = scope;
+        } else if block
+            .stmts
+            .iter()
+            .any(|stmt| matches!(stmt, syn::Stmt::Item(_)))
+        {
+            // A block parsed from macro arguments has no index for its items.
+            // They can shadow enclosing imports and definitions.
+            return;
         }
         self.with_local_scope(|this| visit::visit_block(this, block));
         self.scope = previous;
@@ -1302,6 +1378,21 @@ impl<'ast> Visit<'ast> for References<'_> {
 
     fn visit_macro(&mut self, item: &'ast syn::Macro) {
         self.with_namespace(Namespace::Macro, |this| visit::visit_macro(this, item));
+        let Some(count) = self.resolver.macro_operands(self.scope, &item.path) else {
+            return;
+        };
+        let Ok(args) = item
+            .parse_body_with(syn::punctuated::Punctuated::<Expr, syn::Token![,]>::parse_terminated)
+        else {
+            return;
+        };
+        if args.len() < count {
+            return;
+        }
+        for mut arg in args.into_iter().take(count) {
+            prune_expr(&mut arg, self.cfg);
+            self.visit_expr(&arg);
+        }
     }
 
     fn visit_item_macro(&mut self, item: &'ast syn::ItemMacro) {
@@ -1534,6 +1625,7 @@ fn ast_input<'a>(
         }],
         library: Some(0),
         dependencies,
+        anyhow_aliases: Vec::new(),
     }
 }
 

@@ -475,6 +475,10 @@ pub(crate) fn item_attrs(item: &Item) -> &[Attribute] {
 
 struct PruneCfg<'a>(&'a Cfg<'a>);
 
+pub(crate) fn prune_expr(expr: &mut syn::Expr, cfg: &Cfg<'_>) {
+    PruneCfg(cfg).visit_expr_mut(expr);
+}
+
 impl VisitMut for PruneCfg<'_> {
     fn visit_item_impl_mut(&mut self, item: &mut syn::ItemImpl) {
         item.items.retain(|member| {
