@@ -88,7 +88,7 @@ impl<'a> Node<'a> {
         // The value d' and the evaluations are worked out from, under its own name.
         let (a, symbol) = match self.abstraction {
             AbstractionMeasure::A => ("a", "A"),
-            AbstractionMeasure::AUsed => ("a_used", "A_used"),
+            AbstractionMeasure::AEffective => ("a_effective", "A_effective"),
         };
         format!(
             "{}{newline}n={} r={} h={:.2}{newline}ca={} ce={} {a}={:.2} i={:.2} d'={:.2}{newline}{symbol}={:?} H={:?} I={:?} D'={:?}",

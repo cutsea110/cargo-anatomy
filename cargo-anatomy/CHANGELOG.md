@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Changed
+
+- **Breaking:** Rename the `a_used` metric to `a_effective`, effective abstraction, the counterpart of the abstraction a package has of its own (`a`). `Metrics::a_used` is now `Metrics::a_effective`, `AbstractionMeasure::AUsed` is now `AbstractionMeasure::AEffective`, and the JSON and YAML output has `a_effective` where it had `a_used`: the key of the `metrics` object and the value of `scatter.y` and of `meta.config.evaluation.abstraction.measure`. The diagram labels show `a_effective=` and `A_effective=`, and the scatter names the measure `A_effective`.
+- `--abstraction` and the config setting `measure` take `a_effective`. The former value `a_used` is deprecated and still accepted.
+
 ## [0.10.3] - 2026-12-10
 
 ### Fixed

@@ -3216,8 +3216,8 @@ fn svg_rejects_diagram_only_options() {
 #[test]
 fn abstraction_measure_switches_everything_that_follows_from_it() {
     // lib offers one trait among three definitions (A = 0.33), but its only
-    // dependent holds on to the trait (A_used = 1). With I = 0 that puts lib
-    // far from the main sequence by A and on it by A_used.
+    // dependent holds on to the trait (A_effective = 1). With I = 0 that puts lib
+    // far from the main sequence by A and on it by A_effective.
     let dir = create_workspace(&[
         (
             "app",
@@ -3252,7 +3252,7 @@ fn abstraction_measure_switches_everything_that_follows_from_it() {
     );
     let lib = find_package(&offered, "lib");
     assert!((lib["metrics"]["a"].as_f64().unwrap() - 1.0 / 3.0).abs() < 1e-9);
-    assert_eq!(lib["metrics"]["a_used"], 1.0);
+    assert_eq!(lib["metrics"]["a_effective"], 1.0);
     assert!((lib["metrics"]["d_prime"].as_f64().unwrap() - 2.0 / 3.0).abs() < 1e-9);
     assert_eq!(lib["evaluation"]["a"], "mixed");
     assert_eq!(lib["evaluation"]["d_prime"], "painful");
@@ -3262,22 +3262,25 @@ fn abstraction_measure_switches_everything_that_follows_from_it() {
         serde_json::json!({ "number": 1, "x": 0.0, "y": 0.33, "evaluation": "painful", "crates": ["lib"] })
     );
 
-    // With a_used the two measures themselves stay, and the distance, the
-    // evaluations and the scatter follow A_used.
-    let used = report(&["--abstraction", "a_used"]);
+    // With a_effective the two measures themselves stay, and the distance, the
+    // evaluations and the scatter follow A_effective.
+    let used = report(&["--abstraction", "a_effective"]);
+    assert_eq!(used, report(&["--abstraction", "a-effective"]));
+    // The former name is still accepted.
+    assert_eq!(used, report(&["--abstraction", "a_used"]));
     assert_eq!(used, report(&["--abstraction", "a-used"]));
     assert_eq!(
         used["meta"]["config"]["evaluation"]["abstraction"]["measure"],
-        "a_used"
+        "a_effective"
     );
     let lib = find_package(&used, "lib");
     assert!((lib["metrics"]["a"].as_f64().unwrap() - 1.0 / 3.0).abs() < 1e-9);
-    assert_eq!(lib["metrics"]["a_used"], 1.0);
+    assert_eq!(lib["metrics"]["a_effective"], 1.0);
     assert_eq!(lib["metrics"]["d_prime"], 0.0);
     assert_eq!(lib["metrics"]["d"], 0.0);
     assert_eq!(lib["evaluation"]["a"], "abstract");
     assert_eq!(lib["evaluation"]["d_prime"], "good");
-    assert_eq!(used["scatter"]["y"], "a_used");
+    assert_eq!(used["scatter"]["y"], "a_effective");
     assert_eq!(
         used["scatter"]["points"],
         serde_json::json!([
@@ -3295,7 +3298,7 @@ fn abstraction_measure_switches_everything_that_follows_from_it() {
         .assert()
         .failure();
     cargo_bin_cmd!("cargo-anatomy")
-        .args(["--d-prime-ge", "0.6", "--abstraction", "a_used"])
+        .args(["--d-prime-ge", "0.6", "--abstraction", "a_effective"])
         .current_dir(dir.path())
         .assert()
         .success();
@@ -3303,23 +3306,29 @@ fn abstraction_measure_switches_everything_that_follows_from_it() {
     // The diagram labels name the measure they show.
     let mermaid = stdout(&["-o", "mermaid"]);
     assert!(mermaid.contains("a=0.33 i=0.00 d'=0.67<br/>A=Mixed H=Low I=Stable D'=Painful"));
-    let mermaid = stdout(&["-o", "mermaid", "--abstraction", "a_used"]);
-    assert!(
-        mermaid.contains("a_used=1.00 i=0.00 d'=0.00<br/>A_used=Abstract H=Low I=Stable D'=Good")
-    );
+    let mermaid = stdout(&["-o", "mermaid", "--abstraction", "a_effective"]);
+    assert!(mermaid.contains(
+        "a_effective=1.00 i=0.00 d'=0.00<br/>A_effective=Abstract H=Low I=Stable D'=Good"
+    ));
 
-    let svg = stdout(&["-o", "svg", "--abstraction", "a_used"]);
-    assert!(svg.contains("<title>1: lib\nI=0.00 A_used=1.00 good</title>"));
-    assert!(svg.contains("main sequence (A_used + I = 1)"));
+    let svg = stdout(&["-o", "svg", "--abstraction", "a_effective"]);
+    assert!(svg.contains("<title>1: lib\nI=0.00 A_effective=1.00 good</title>"));
+    assert!(svg.contains("main sequence (A_effective + I = 1)"));
 
     // The config selects the measure too, and the command line wins over it.
+    std::fs::write(
+        dir.path().join(".anatomy.toml"),
+        "[evaluation.abstraction]\nmeasure = \"a_effective\"\n",
+    )
+    .unwrap();
+    assert_eq!(report(&[]), used);
+    assert_eq!(report(&["--abstraction", "a"]), offered);
     std::fs::write(
         dir.path().join(".anatomy.toml"),
         "[evaluation.abstraction]\nmeasure = \"a_used\"\n",
     )
     .unwrap();
     assert_eq!(report(&[]), used);
-    assert_eq!(report(&["--abstraction", "a"]), offered);
     std::fs::write(
         dir.path().join(".anatomy.toml"),
         "[evaluation.abstraction]\nmeasure = \"i\"\n",
@@ -3343,5 +3352,5 @@ fn abstraction_measure_switches_everything_that_follows_from_it() {
         .get_output()
         .stderr
         .clone();
-    assert!(String::from_utf8_lossy(&err).contains("possible values: a, a_used"));
+    assert!(String::from_utf8_lossy(&err).contains("possible values: a, a_effective"));
 }
