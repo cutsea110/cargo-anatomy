@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Added
+
+- Mark explicit trait implementations with dashed arrows in expanded Mermaid
+  and DOT diagrams.
+
 ## [0.11.1] - 2026-12-11
 
 ### Changed

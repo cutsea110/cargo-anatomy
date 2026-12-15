@@ -1,5 +1,5 @@
 use crate::{layout, CrateDetails, OutputEntry};
-use cargo_anatomy::{AbstractionMeasure, ClassKind, SymbolModules};
+use cargo_anatomy::{AbstractionMeasure, ClassKind, DiagramDetails, SymbolModules};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write;
 
@@ -17,7 +17,8 @@ pub(crate) enum Graph<'a> {
 
 pub(crate) struct Options<'a> {
     pub(crate) graph: Graph<'a>,
-    pub(crate) expanded: &'a HashMap<String, SymbolModules>,
+    pub(crate) expanded: &'a HashSet<String>,
+    pub(crate) diagrams: &'a HashMap<String, DiagramDetails>,
     /// Packages to centre the diagram on. When not empty, only these packages,
     /// their direct neighbours and the edges that touch them are drawn.
     pub(crate) focus: &'a HashSet<String>,
@@ -308,7 +309,10 @@ pub(crate) fn render(
             Node::new(
                 entry,
                 id,
-                options.expanded.get(name),
+                options
+                    .expanded
+                    .contains(name)
+                    .then(|| &options.diagrams[name].modules),
                 options.focus.contains(name),
                 options.abstraction,
                 &mut used,
@@ -330,8 +334,15 @@ pub(crate) fn render(
         }
         Graph::Types | Graph::Symbols => {
             let count_symbols = matches!(options.graph, Graph::Symbols);
-            for node in &nodes {
-                source_edges(&mut edges, node, &by_name, count_symbols);
+            for ((name, _), node) in names.iter().zip(&nodes) {
+                source_edges(
+                    &mut edges,
+                    name,
+                    node,
+                    &by_name,
+                    options.diagrams.get(name),
+                    count_symbols,
+                );
             }
         }
     }
@@ -450,6 +461,9 @@ enum Label {
     Text(String),
     /// The count of the original type diagram, whose Mermaid form is kept.
     TypeCount(usize),
+    Implementation {
+        also_referenced: bool,
+    },
 }
 
 struct Edge<'a> {
@@ -475,6 +489,17 @@ impl Edge<'_> {
                     "    \"{source}\" -> \"{target}\" [taillabel=\"{count}\"];"
                 )
             }
+            (Format::Dot, Label::Implementation { also_referenced }) => {
+                let label = implementation_label(*also_referenced);
+                writeln!(
+                    out,
+                    "    \"{source}\" -> \"{target}\" [style=dashed, label=\"{label}\"];"
+                )
+            }
+            (Format::Mermaid, Label::Implementation { also_referenced }) => {
+                let label = implementation_label(*also_referenced);
+                writeln!(out, "    {source} -. {label} .-> {target}")
+            }
             (Format::Mermaid, Label::None) => writeln!(out, "    {source} --> {target}"),
             (Format::Mermaid, Label::Text(label)) => {
                 writeln!(out, "    {source} -->|\"{label}\"| {target}")
@@ -484,6 +509,48 @@ impl Edge<'_> {
             }
         }
         .unwrap();
+    }
+}
+
+fn implementation_label(also_referenced: bool) -> &'static str {
+    if also_referenced {
+        "impl + ref"
+    } else {
+        "impl"
+    }
+}
+
+#[derive(Default)]
+struct Relations {
+    implements: bool,
+    references: bool,
+}
+
+impl Relations {
+    fn add(&mut self, diagram: Option<&DiagramDetails>, source: &str, package: &str, target: &str) {
+        let implementation = diagram
+            .and_then(|diagram| diagram.trait_implementations.get(source))
+            .and_then(|implementations| {
+                implementations
+                    .iter()
+                    .find(|edge| edge.package == package && edge.symbol == target)
+            });
+        if let Some(implementation) = implementation {
+            self.implements = true;
+            self.references |= implementation.also_referenced;
+        } else {
+            self.references = true;
+        }
+    }
+
+    fn label(&self) -> Label {
+        if self.implements {
+            Label::Implementation {
+                also_referenced: self.references,
+            }
+        } else {
+            Label::None
+        }
     }
 }
 
@@ -519,8 +586,10 @@ fn cargo_edges<'a>(
 
 fn source_edges<'a>(
     edges: &mut Vec<Edge<'a>>,
+    package: &str,
     node: &'a Node<'a>,
     nodes: &HashMap<&str, &'a Node<'a>>,
+    diagram: Option<&DiagramDetails>,
     count_symbols: bool,
 ) {
     let Some(details) = &node.entry.details else {
@@ -529,16 +598,18 @@ fn source_edges<'a>(
     if node.expanded() {
         for (source, targets) in &details.internal_depends_on {
             for target in targets {
+                let mut relation = Relations::default();
+                relation.add(diagram, source, package, target);
                 edges.push(Edge {
                     source: node.symbol(source),
                     target: node.symbol(target),
-                    label: Label::None,
+                    label: relation.label(),
                 });
             }
         }
     }
 
-    let mut individual = BTreeSet::new();
+    let mut individual = BTreeMap::<_, Relations>::new();
     let mut packages = BTreeMap::<&str, usize>::new();
     for (source, dependencies) in &details.external_depends_on {
         for (destination, targets) in dependencies {
@@ -547,7 +618,10 @@ fn source_edges<'a>(
             };
             if node.expanded() || target_node.expanded() {
                 for target in targets {
-                    individual.insert((node.symbol(source), target_node.symbol(target)));
+                    individual
+                        .entry((node.symbol(source), target_node.symbol(target)))
+                        .or_default()
+                        .add(diagram, source, destination, target);
                 }
             } else {
                 let count = packages.entry(&target_node.id).or_default();
@@ -562,11 +636,11 @@ fn source_edges<'a>(
             }
         }
     }
-    for (source, target) in individual {
+    for ((source, target), relations) in individual {
         edges.push(Edge {
             source,
             target,
-            label: Label::None,
+            label: relations.label(),
         });
     }
     for (target, count) in packages {

@@ -8,7 +8,7 @@ mod layout;
 mod scatter;
 
 use cargo_anatomy::{
-    analyze_cargo_packages_for_host_with_modules, cargo_dependency_graph, crate_target_name,
+    analyze_cargo_packages_for_diagram, cargo_dependency_graph, crate_target_name,
     AbstractionMeasure, AnalysisHost, CrateDetail, CrateKind,
 };
 use cargo_metadata::{DependencyKind, Metadata, MetadataCommand, NodeDep, Package, Resolve};
@@ -727,29 +727,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
     let include_details = show_all || !matches!(graph, diagram::Graph::Types);
-    let include_modules = include_details
+    let expand_symbols = include_details
         && matches!(format, OutputFormat::Diagram(_))
         && (show_types_crates_all || !raw_show_types_crates.is_empty());
-    let results = analyze_cargo_packages_for_host_with_modules(
+    let results = analyze_cargo_packages_for_diagram(
         &metadata,
         &packages,
         eval_thresholds,
         &host,
-        include_modules,
+        expand_symbols,
     )?;
-    let mut expanded = HashMap::new();
+    let mut expanded = HashSet::new();
+    let mut diagrams = HashMap::new();
     let mut focus = HashSet::new();
     let mut unknown_focus = raw_focus.clone();
     let mut name_map = Vec::new();
     let mut details_map = HashMap::new();
-    for (result, modules) in results {
-        if include_modules
+    for (result, diagram) in results {
+        if expand_symbols
             && ((show_types_crates_all && result.detail.kind == CrateKind::Workspace)
                 || [&result.crate_name, &result.package_name, &result.graph_name]
                     .into_iter()
                     .any(|name| raw_show_types_crates.contains(name)))
         {
-            expanded.insert(result.graph_name.clone(), modules);
+            expanded.insert(result.graph_name.clone());
         }
         let mut focused = false;
         for name in [&result.crate_name, &result.package_name, &result.graph_name] {
@@ -758,6 +759,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         if focused {
             focus.insert(result.graph_name.clone());
+        }
+        if expand_symbols {
+            diagrams.insert(result.graph_name.clone(), diagram);
         }
         name_map.push((result.graph_name.clone(), result.package_name));
         details_map.insert(result.graph_name, result.detail);
@@ -790,6 +794,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &diagram::Options {
             graph,
             expanded: &expanded,
+            diagrams: &diagrams,
             focus: &focus,
             external_scopes: include_external.then_some(&raw_external_scopes),
             host: host.triple().unwrap_or(&build_platform),

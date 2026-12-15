@@ -420,6 +420,73 @@ fn dot_show_types_external_crate() {
     assert!(s.contains("\"app_App\" -> \"dep_Dep\""));
 }
 
+/// The expanded diagram distinguishes implementing a port from referring to it.
+#[test]
+fn expanded_edges_distinguish_trait_implementations_and_references() {
+    let dir = create_workspace(&[
+        ("api", "pub trait Port<T> {} pub struct Payload;"),
+        (
+            "app",
+            r#"
+            use api::{Payload, Port as BackendPort};
+
+            trait LocalPort {}
+            struct Adapter;
+            impl LocalPort for Adapter {}
+            impl BackendPort<Payload> for Adapter {}
+
+            struct Service(Box<dyn BackendPort<Payload>>);
+
+            struct Both(Box<dyn BackendPort<Payload>>);
+            impl BackendPort<Payload> for Both {}
+            "#,
+        ),
+    ]);
+    add_dependency(dir.path(), "app", "api");
+
+    let render = |args: &[&str]| {
+        let stdout = cargo_bin_cmd!("cargo-anatomy")
+            .args(args)
+            .current_dir(dir.path())
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone();
+        String::from_utf8(stdout).unwrap()
+    };
+
+    let mermaid = render(&["-a", "-o", "mermaid", "--show-types-crates", "app,api"]);
+    for edge in [
+        "app_Adapter -. impl .-> app_LocalPort",
+        "app_Adapter -. impl .-> api_Port",
+        "app_Adapter --> api_Payload",
+        "app_Service --> api_Port",
+        "app_Both -. impl + ref .-> api_Port",
+    ] {
+        assert!(mermaid.lines().any(|line| line.trim() == edge), "{mermaid}");
+    }
+
+    let collapsed = render(&[
+        "--graph=symbols",
+        "-o",
+        "mermaid",
+        "--show-types-crates",
+        "api",
+    ]);
+    assert!(
+        collapsed.contains("app -. impl + ref .-> api_Port"),
+        "{collapsed}"
+    );
+
+    let dot = render(&["-a", "-o", "dot", "--show-types-crates", "app,api"]);
+    assert!(
+        dot.contains(r#""app_Adapter" -> "api_Port" [style=dashed, label="impl"]"#),
+        "{dot}"
+    );
+    assert!(dot.contains(r#""app_Service" -> "api_Port";"#), "{dot}");
+}
+
 #[test]
 fn mermaid_show_types_external_crate() {
     let dir = tempfile::tempdir().unwrap();
