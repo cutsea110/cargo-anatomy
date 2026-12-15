@@ -1,7 +1,7 @@
 use crate::source::{item_attrs, prune_expr, Cfg, Host};
 use crate::{
-    evaluate_metrics_with, ClassInfo, ClassKind, CrateDetail, CrateKind, EvaluationThresholds,
-    IncomingCounts, Metrics, SymbolModules,
+    evaluate_metrics_with, ClassInfo, ClassKind, CrateDetail, CrateKind, DiagramDetails,
+    EvaluationThresholds, IncomingCounts, Metrics, TraitImplementation,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use syn::visit::{self, Visit};
@@ -990,6 +990,7 @@ struct References<'a> {
     resolver: Resolver<'a>,
     hints: &'a TypeHints,
     edges: &'a mut HashSet<(SymbolId, SymbolId)>,
+    implementations: &'a mut HashSet<(SymbolId, SymbolId)>,
     scope: ScopeId,
     cfg: &'a Cfg<'a>,
     owner: Option<SymbolId>,
@@ -1003,6 +1004,38 @@ impl References<'_> {
         if let Some(owner) = self.owner.filter(|&owner| owner != target) {
             self.edges.insert((owner, target));
         }
+    }
+
+    fn path_target(&self, path: &syn::Path) -> Option<SymbolId> {
+        let name = ident(&path.segments.first()?.ident);
+        let shadowed = path.leading_colon.is_none()
+            && (self.generic_types.contains_key(&name)
+                || (self.namespace == Namespace::Value
+                    && path.segments.len() == 1
+                    && self.local(&name).is_some()));
+        if shadowed {
+            return None;
+        }
+        self.resolver.symbol(self.scope, path, self.namespace)
+    }
+
+    fn visit_impl_trait(&mut self, path: &syn::Path, positive: bool) {
+        if let Some(target) = self.path_target(path) {
+            if positive
+                && matches!(
+                    self.resolver.0.symbols[target].kind,
+                    Kind::Class(ClassKind::Trait)
+                )
+            {
+                if let Some(owner) = self.owner.filter(|&owner| owner != target) {
+                    self.implementations.insert((owner, target));
+                }
+            } else {
+                self.record(target);
+            }
+        }
+        // A generic argument in the trait path is a separate reference.
+        visit::visit_path(self, path);
     }
 
     fn with_generics(&mut self, generics: &syn::Generics, visit: impl FnOnce(&mut Self)) {
@@ -1250,7 +1283,16 @@ impl<'ast> Visit<'ast> for References<'_> {
                 .filter(|&owner| {
                     this.resolver.0.package(owner) == this.resolver.0.scopes[this.scope].package
                 });
-            visit::visit_item_impl(this, item);
+            this.visit_generics(&item.generics);
+            if let Some((path, _)) = &item.trait_ {
+                this.with_namespace(Namespace::Type, |this| {
+                    this.visit_impl_trait(path, item.modifiers.polarity.is_none());
+                });
+            }
+            this.visit_type(&item.self_ty);
+            for item in &item.items {
+                this.visit_impl_item(item);
+            }
             this.owner = previous;
         });
     }
@@ -1371,19 +1413,8 @@ impl<'ast> Visit<'ast> for References<'_> {
     fn visit_attribute(&mut self, _: &'ast syn::Attribute) {}
 
     fn visit_path(&mut self, path: &'ast syn::Path) {
-        if let Some(first) = path.segments.first() {
-            let name = ident(&first.ident);
-            let unqualified = path.leading_colon.is_none();
-            let shadowed = unqualified
-                && (self.generic_types.contains_key(&name)
-                    || (self.namespace == Namespace::Value
-                        && path.segments.len() == 1
-                        && self.local(&name).is_some()));
-            if !shadowed {
-                if let Some(target) = self.resolver.symbol(self.scope, path, self.namespace) {
-                    self.record(target);
-                }
-            }
+        if let Some(target) = self.path_target(path) {
+            self.record(target);
         }
         visit::visit_path(self, path);
     }
@@ -1440,7 +1471,7 @@ pub(crate) fn analyze(
     thresholds: &EvaluationThresholds,
     unqualified_external: &HashSet<String>,
     host: Option<&Host>,
-    modules: Option<&mut [SymbolModules]>,
+    diagrams: Option<&mut [DiagramDetails]>,
 ) -> Vec<CrateDetail> {
     // Cargo target parsing already prunes feature conditions for each package.
     let cfg = &Cfg {
@@ -1480,12 +1511,14 @@ pub(crate) fn analyze(
     }
 
     let mut edges = HashSet::new();
+    let mut implementations = HashSet::new();
     for (input, roots) in crates.iter().zip(&roots) {
         for (target, &scope) in input.targets.iter().zip(roots) {
             let mut visitor = References {
                 resolver: Resolver(&index),
                 hints: &hints,
                 edges: &mut edges,
+                implementations: &mut implementations,
                 scope,
                 cfg,
                 owner: None,
@@ -1500,7 +1533,15 @@ pub(crate) fn analyze(
             }
         }
     }
-    summarize(crates, thresholds, &index, &roots, edges, modules)
+    summarize(
+        crates,
+        thresholds,
+        &index,
+        &roots,
+        &edges,
+        &implementations,
+        diagrams,
+    )
 }
 
 type InternalEdges = BTreeMap<String, BTreeSet<String>>;
@@ -1564,8 +1605,9 @@ fn summarize(
     thresholds: &EvaluationThresholds,
     index: &Index,
     roots: &[Vec<ScopeId>],
-    edges: HashSet<(SymbolId, SymbolId)>,
-    mut modules: Option<&mut [SymbolModules]>,
+    edges: &HashSet<(SymbolId, SymbolId)>,
+    implementations: &HashSet<(SymbolId, SymbolId)>,
+    mut diagrams: Option<&mut [DiagramDetails]>,
 ) -> Vec<CrateDetail> {
     let mut summaries: Vec<_> = crates.iter().map(|_| PackageSummary::default()).collect();
     let names = index.paths(crates, roots);
@@ -1575,10 +1617,10 @@ fn summarize(
         let Some(summary) = summaries.get_mut(package) else {
             continue;
         };
-        if let Some(modules) = &mut modules {
+        if let Some(diagrams) = &mut diagrams {
             let path = index.module_path(symbol, &crates[package], &roots[package]);
             if !path.is_empty() {
-                modules[package].insert(names[id].clone(), path);
+                diagrams[package].modules.insert(names[id].clone(), path);
             }
         }
         if let Kind::Class(kind) = symbol.kind {
@@ -1591,7 +1633,7 @@ fn summarize(
         }
     }
 
-    for (source, target) in edges {
+    for &(source, target) in edges.union(implementations) {
         let from = index.package(source);
         let to = index.package(target);
         let class_edge = index.symbols[source].kind.counts_as_class()
@@ -1637,6 +1679,22 @@ fn summarize(
                     .or_default()
                     .insert(names[source].clone());
             }
+        }
+    }
+
+    if let Some(diagrams) = diagrams {
+        for &(source, target) in implementations {
+            let from = index.package(source);
+            let to = index.package(target);
+            diagrams[from]
+                .trait_implementations
+                .entry(names[source].clone())
+                .or_default()
+                .push(TraitImplementation {
+                    package: crates[to].name.clone(),
+                    symbol: names[target].clone(),
+                    also_referenced: edges.contains(&(source, target)),
+                });
         }
     }
 

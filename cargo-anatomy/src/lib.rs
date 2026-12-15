@@ -17,17 +17,35 @@ use std::panic::Location;
 use syn::File;
 
 pub use source::{parse_package, Host as AnalysisHost};
-#[doc(hidden)]
-pub use workspace::analyze_cargo_packages_for_host_with_modules;
 pub use workspace::{
     analyze_cargo_packages, analyze_cargo_packages_for_host, cargo_dependency_graph,
     crate_target_name, PackageAnalysis,
+};
+#[doc(hidden)]
+pub use workspace::{
+    analyze_cargo_packages_for_diagram, analyze_cargo_packages_for_host_with_modules,
 };
 
 /// Definition paths keyed by symbol name. Single-target crate roots are omitted.
 /// In multi-target packages, paths begin with the defining target's label.
 #[doc(hidden)]
 pub type SymbolModules = BTreeMap<String, Vec<String>>;
+
+/// Source information used to render expanded dependency diagrams.
+#[doc(hidden)]
+#[derive(Clone, Default)]
+pub struct DiagramDetails {
+    pub modules: SymbolModules,
+    pub trait_implementations: BTreeMap<String, Vec<TraitImplementation>>,
+}
+
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct TraitImplementation {
+    pub package: String,
+    pub symbol: String,
+    pub also_referenced: bool,
+}
 
 /// Wrap an error with file and line information.
 ///

@@ -2,7 +2,7 @@ use crate::analysis::{analyze, CrateInput, TargetInput};
 use crate::source::{
     default_features, enable_features, is_library, parse_targets, primary_target, Cfg, Host,
 };
-use crate::{CrateDetail, CrateKind, EvaluationThresholds, SymbolModules};
+use crate::{CrateDetail, CrateKind, DiagramDetails, EvaluationThresholds, SymbolModules};
 use cargo_metadata::{Dependency, DependencyKind, Metadata, Node, Package, PackageId, Resolve};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -35,14 +35,14 @@ pub fn analyze_cargo_packages_for_host(
     host: &Host,
 ) -> Result<Vec<PackageAnalysis>, Box<dyn std::error::Error>> {
     Ok(
-        analyze_cargo_packages_for_host_with_modules(metadata, packages, thresholds, host, false)?
+        analyze_cargo_packages_for_diagram(metadata, packages, thresholds, host, false)?
             .into_iter()
             .map(|(analysis, _)| analysis)
             .collect(),
     )
 }
 
-/// Analyze Cargo packages and optionally collect their symbols' module paths for diagrams.
+/// Analyze Cargo packages and optionally collect their symbols' module paths.
 #[doc(hidden)]
 pub fn analyze_cargo_packages_for_host_with_modules(
     metadata: &Metadata,
@@ -51,6 +51,23 @@ pub fn analyze_cargo_packages_for_host_with_modules(
     host: &Host,
     include_modules: bool,
 ) -> Result<Vec<(PackageAnalysis, SymbolModules)>, Box<dyn std::error::Error>> {
+    Ok(
+        analyze_cargo_packages_for_diagram(metadata, packages, thresholds, host, include_modules)?
+            .into_iter()
+            .map(|(analysis, diagram)| (analysis, diagram.modules))
+            .collect(),
+    )
+}
+
+/// Analyze Cargo packages and optionally collect source details for expanded diagrams.
+#[doc(hidden)]
+pub fn analyze_cargo_packages_for_diagram(
+    metadata: &Metadata,
+    packages: &[&Package],
+    thresholds: &EvaluationThresholds,
+    host: &Host,
+    include_diagram_details: bool,
+) -> Result<Vec<(PackageAnalysis, DiagramDetails)>, Box<dyn std::error::Error>> {
     let packages = unique_packages(packages);
     let package_indices: HashMap<_, _> = packages
         .iter()
@@ -115,26 +132,26 @@ pub fn analyze_cargo_packages_for_host_with_modules(
         })
         .collect();
 
-    let mut modules = vec![SymbolModules::new(); packages.len()];
+    let mut diagrams = vec![DiagramDetails::default(); packages.len()];
     let details = analyze(
         &inputs,
         thresholds,
         &HashSet::new(),
         Some(host),
-        include_modules.then_some(&mut modules),
+        include_diagram_details.then_some(&mut diagrams),
     );
     Ok(names
         .into_iter()
         .zip(details)
-        .zip(modules)
-        .map(|((names, detail), modules)| {
+        .zip(diagrams)
+        .map(|((names, detail), diagram)| {
             let analysis = PackageAnalysis {
                 package_name: names.package,
                 crate_name: names.krate,
                 graph_name: names.graph,
                 detail,
             };
-            (analysis, modules)
+            (analysis, diagram)
         })
         .collect())
 }

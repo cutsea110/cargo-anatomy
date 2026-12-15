@@ -156,6 +156,11 @@ requires `-a` for this expansion. DOT and Mermaid diagrams group symbols in
 nested boxes for their defining modules. For packages with multiple Cargo
 targets, each target has its own box. `--show-types-crates-all` expands all
 workspace packages (experimental).
+Expanded edges from a type to a trait use a dashed `impl` arrow for an explicit
+`impl Trait for Type`. A solid arrow denotes a source reference, which can be
+a type annotation or bound as well as a use in executable code. `impl + ref`
+means the same arrow represents both relationships, including where symbols
+are grouped under a package.
 
 Use `--focus=<CRATE1,CRATE2>` to centre a diagram on a few packages when the
 whole graph is hard to follow. The diagram then contains the focused packages,
